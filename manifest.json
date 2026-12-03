@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "files": [
+    "server.js",
+    "index.html",
+    "instrlock.js",
+    "update.js",
+    "splash.ps1",
+    "set-logo.ps1",
+    "icon.ico",
+    "logo.png",
+    "user.png",
+    "instructions.enc"
+  ]
+}

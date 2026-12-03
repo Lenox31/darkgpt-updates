@@ -1,0 +1,384 @@
+// Serveur local minimal + ouverture de la fenêtre de chat (Edge en mode app).
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+// Filet anti-plantage : on journalise au lieu de laisser le serveur mourir en silence.
+const CRASH_LOG = require('path').join(__dirname, 'server-error.log');
+const logErr = (tag, e) => { try { fs.appendFileSync(CRASH_LOG, `${new Date().toISOString()} ${tag} ${e && e.stack || e}\n`); } catch {} };
+process.on('uncaughtException', (e) => logErr('EXC', e));
+process.on('unhandledRejection', (e) => logErr('REJ', e));
+
+const PORT = 11500;
+const DIR = __dirname;
+const OLLAMA_EXE = path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe');
+const EDGE = [
+  path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+].find((p) => fs.existsSync(p));
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.ico': 'image/x-icon', '.png': 'image/png' };
+
+function ollamaUp() {
+  return new Promise((res) => {
+    const r = http.get('http://127.0.0.1:11434/api/version', (x) => { x.resume(); res(true); });
+    r.on('error', () => res(false));
+    r.setTimeout(1500, () => { r.destroy(); res(false); });
+  });
+}
+
+async function ensureOllama() {
+  if (await ollamaUp()) return true;
+  // Pas de "detached" : Ollama hérite de la console SANS fenêtre de ce serveur, et ses
+  // sous-programmes (détection de la carte graphique...) aussi -> plus aucun clignotement.
+  if (fs.existsSync(OLLAMA_EXE)) spawn(OLLAMA_EXE, ['serve'], { windowsHide: true, stdio: 'ignore' });
+  for (let i = 0; i < 60; i++) { if (await ollamaUp()) return true; await new Promise((r) => setTimeout(r, 500)); }
+  return false;
+}
+
+// Mêmes réglages pour le préchargement et le chat : sinon Ollama recharge le modèle au 1er message.
+const CTX = 8192, KEEP = '30m';
+// Charge le modèle en mémoire PENDANT l'animation, pour que le premier message soit immédiat.
+async function preloadModel() {
+  try {
+    const { models } = await (await fetch('http://127.0.0.1:11434/api/tags')).json();
+    const m = (models.find((x) => /huihui_ai\/qwen3-abliterated/.test(x.name)) || models[0] || {}).name;
+    if (m) await (await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST',
+      body: JSON.stringify({ model: m, keep_alive: KEEP, options: { num_ctx: CTX } }) })).text();
+  } catch (e) { logErr('PRELOAD', e); }
+}
+
+const W = 1100, H = 800;
+function screenCenter() {
+  try {
+    const out = require('child_process').execSync(
+      'powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms;$a=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea;\\"$($a.Width) $($a.Height)\\""',
+      { timeout: 4000, windowsHide: true }).toString().trim().split(/\s+/).map(Number);
+    if (out.length >= 2 && out[0] > 0) return [Math.max(0, (out[0] - W) / 2 | 0), Math.max(0, (out[1] - H) / 2 | 0)];
+  } catch {}
+  return null;
+}
+
+// Signal lu par l'animation de lancement : un fichier-drapeau, vérifié instantanément (sans réseau).
+let appShown = false;
+const SHOWN_FLAG = path.join(DIR, '.app-ready');
+try { fs.unlinkSync(SHOWN_FLAG); } catch {} // repart propre à chaque démarrage
+let windowOpened = false;
+function openWindow() {
+  if (windowOpened) return; windowOpened = true; // jamais deux fois
+  const url = `http://127.0.0.1:${PORT}/`;
+  if (!EDGE) { spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref(); return; }
+  const profile = path.join(DIR, '.edge-profile');
+  // Purge la session restaurable d'Edge : il ne rouvrira jamais un ancien onglet (ex. page d'erreur).
+  for (const f of ['Current Session', 'Current Tabs', 'Last Session', 'Last Tabs']) {
+    try { fs.unlinkSync(path.join(profile, 'Default', f)); } catch {}
+  }
+  const pos = screenCenter();
+  const args = [`--app=${url}`, `--user-data-dir=${profile}`, `--window-size=${W},${H}`, '--no-first-run'];
+  if (pos) args.push(`--window-position=${pos[0]},${pos[1]}`);
+  const p = spawn(EDGE, args, { stdio: 'ignore' });
+  p.on('exit', () => process.exit(0)); // fenêtre fermée -> on arrête le serveur
+}
+
+// Instructions système verrouillées (modifiables seulement avec la clé maîtresse).
+const KEY_OUT = path.join(require('os').homedir(), 'Desktop', 'DarkGPT - CLE INSTRUCTIONS.txt');
+const instr = require('./instrlock')(DIR, KEY_OUT);
+
+const HISTORY = path.join(DIR, 'history.json');
+function readBody(req, max) {
+  return new Promise((ok, ko) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > max) { req.destroy(); ko(new Error('trop gros')); } else chunks.push(c); });
+    req.on('end', () => ok(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', ko);
+  });
+}
+
+// ---------- Exécuteur de code Python local (outil d'agent) ----------
+// Donne au modèle un vrai interpréteur : il écrit du code, on l'exécute, il lit le résultat.
+// Isolé dans un dossier temporaire, avec limite de temps. Tourne sur la machine locale de l'utilisateur.
+const { execFile } = require('child_process');
+function pythonExe() {
+  const cands = [
+    path.join(DIR, '..', 'searxng', 'venv', 'Scripts', 'python.exe'), // venv de l'app
+    path.join(DIR, '..', 'python', 'python.exe'),                      // python embarqué (installeur)
+    'python',
+  ];
+  return cands.find((p) => p === 'python' || fs.existsSync(p)) || 'python';
+}
+function runPython(code, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let dir;
+    try { dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dgpy-')); }
+    catch (e) { return resolve({ stdout: '', stderr: 'tmp: ' + e.message, timedout: false }); }
+    const file = path.join(dir, 'main.py');
+    try { fs.writeFileSync(file, String(code)); } catch (e) { return resolve({ stdout: '', stderr: 'write: ' + e.message, timedout: false }); }
+    execFile(pythonExe(), ['-I', '-X', 'utf8', file], { cwd: dir, timeout: timeoutMs, maxBuffer: 2e6, windowsHide: true },
+      (err, stdout, stderr) => {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+        const timedout = !!(err && err.killed);
+        resolve({ stdout: (stdout || '').slice(0, 12000), stderr: (stderr || '').slice(0, 4000), timedout });
+      });
+  });
+}
+
+// ---------- Recherche web gratuite : SearXNG installé sur ce PC ----------
+const SEARX_DIR = path.join(DIR, '..', 'searxng');
+const SEARX = 'http://127.0.0.1:8888';
+let searxProc = null;
+
+function searxUp() {
+  return new Promise((res) => {
+    const r = http.get(SEARX + '/healthz', (x) => { x.resume(); res(x.statusCode < 500); });
+    r.on('error', () => res(false));
+    r.setTimeout(2500, () => { r.destroy(); res(false); });
+  });
+}
+let searxStarting = null;
+async function ensureSearx() {
+  if (await searxUp()) return true;
+  const py = path.join(SEARX_DIR, 'venv', 'Scripts', 'python.exe');
+  if (!fs.existsSync(py)) return false;
+  // Un seul démarrage à la fois : les appels concurrents attendent le même.
+  if (!searxStarting) {
+    searxStarting = (async () => {
+      if (!searxProc || searxProc.exitCode !== null) {
+        searxProc = spawn(py, ['-m', 'searx.webapp'], {
+          cwd: path.join(SEARX_DIR, 'app'), windowsHide: true, stdio: 'ignore',
+          env: { ...process.env, SEARXNG_SETTINGS_PATH: path.join(SEARX_DIR, 'settings.yml'), PYTHONPATH: path.join(SEARX_DIR, 'winshim') },
+        });
+      }
+      // Démarrage à froid parfois long (jusqu'à ~1 min sous charge pendant que le modèle charge).
+      for (let i = 0; i < 120; i++) { if (await searxUp()) return true; await new Promise((r) => setTimeout(r, 500)); }
+      return false;
+    })().finally(() => { searxStarting = null; });
+  }
+  return searxStarting;
+}
+process.on('exit', () => { if (searxProc && searxProc.exitCode === null) searxProc.kill(); });
+
+async function webSearch(query) {
+  if (!(await ensureSearx())) return { status: 503, body: { error: 'Le moteur de recherche local (SearXNG) ne démarre pas.' } };
+  const r = await fetch(`${SEARX}/search?format=json&language=fr&q=${encodeURIComponent(query)}`, {
+    headers: { 'X-Real-IP': '127.0.0.1' }, signal: AbortSignal.timeout(25000),
+  });
+  if (!r.ok) return { status: 502, body: { error: `Moteur de recherche : erreur ${r.status}` } };
+  const d = await r.json();
+  const results = (d.results || []).slice(0, 6).map((x) => ({ title: x.title, url: x.url, content: x.content || '' }));
+  return { status: 200, body: { results } };
+}
+
+// ---------- Lecture de page, protégée contre l'accès au réseau local ----------
+const dns = require('dns');
+const net = require('net');
+const https = require('https');
+
+function isPrivateIp(ip) {
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase();
+    if (v.startsWith('::ffff:')) return isPrivateIp(v.slice(7));
+    return v === '::' || v === '::1' || /^f[cd]/.test(v) || /^fe[89ab]/.test(v) || /^ff/.test(v);
+  }
+  const [a, b] = ip.split('.').map(Number);
+  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19));
+}
+// Vérifie l'adresse IP au moment même de la connexion (bloque aussi le DNS rebinding).
+function safeLookup(host, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
+  dns.lookup(host, { ...opts, all: true }, (err, list) => {
+    if (err) return cb(err);
+    if (!list.length || list.some((a) => isPrivateIp(a.address))) return cb(new Error('adresse du réseau local interdite'));
+    if (opts.all) cb(null, list); else cb(null, list[0].address, list[0].family);
+  });
+}
+
+function getPage(url, hops = 0) {
+  return new Promise((ok, ko) => {
+    let u; try { u = new URL(url); } catch { return ko(new Error('URL invalide')); }
+    if (!/^https?:$/.test(u.protocol)) return ko(new Error('seuls http et https sont autorisés'));
+    if (net.isIP(u.hostname.replace(/^\[|\]$/g, '')) && isPrivateIp(u.hostname.replace(/^\[|\]$/g, ''))) return ko(new Error('adresse du réseau local interdite'));
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.get(u, {
+      lookup: safeLookup, timeout: 15000,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36', 'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8', Accept: 'text/html,text/plain;q=0.9,*/*;q=0.5' },
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (hops >= 5) return ko(new Error('trop de redirections'));
+        return getPage(new URL(res.headers.location, u).href, hops + 1).then(ok, ko);
+      }
+      if (res.statusCode >= 400) { res.resume(); return ko(new Error(`la page répond ${res.statusCode}`)); }
+      const type = String(res.headers['content-type'] || '');
+      if (type && !/text\/|html|xml|json/.test(type)) { res.resume(); return ko(new Error(`pas une page texte (${type.split(';')[0]})`)); }
+      const chunks = []; let size = 0;
+      res.on('data', (c) => { size += c.length; if (size > 3e6) res.destroy(); else chunks.push(c); });
+      res.on('close', () => ok({ buf: Buffer.concat(chunks), type, url: u.href }));
+      res.on('error', ko);
+    });
+    req.on('timeout', () => req.destroy(new Error('la page ne répond pas')));
+    req.on('error', ko);
+  });
+}
+
+const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç', ecirc: 'ê', ocirc: 'ô', rsquo: '’', lsquo: '‘', laquo: '«', raquo: '»', hellip: '…', mdash: '—', ndash: '–' };
+const decodeEnt = (s) => s.replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (m, e) => {
+  if (e[0] === '#') { const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m; }
+  return ENT[e.toLowerCase()] ?? m;
+});
+
+function htmlToText(html) {
+  const title = decodeEnt((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '').trim();
+  let body = (html.match(/<(main|article)[\s>][\s\S]*<\/\1>/i) || [html.replace(/<head[\s\S]*?<\/head>/i, ' ')])[0];
+  body = body.replace(/<(script|style|noscript|svg|nav|footer|header|form|iframe|template)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(br|\/p|\/div|\/li|\/h\d|\/tr|\/section|\/article)[^>]*>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<[^>]+>/g, ' ');
+  const text = decodeEnt(body).replace(/[ \t\f\v\r]+/g, ' ').replace(/ *\n */g, '\n').replace(/^(- ?)?$\n/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { title, content: text };
+}
+
+async function webFetch(url) {
+  const { buf, type, url: finalUrl } = await getPage(url);
+  let charset = (type.match(/charset=([\w-]+)/i) || [])[1];
+  if (!charset) charset = (buf.subarray(0, 2000).toString('latin1').match(/<meta[^>]+charset=["']?([\w-]+)/i) || [])[1] || 'utf-8';
+  let text; try { text = new TextDecoder(charset).decode(buf); } catch { text = buf.toString('utf8'); }
+  const page = /html|xml/.test(type) || /<html/i.test(text.slice(0, 500)) ? htmlToText(text) : { title: '', content: text.trim() };
+  return { status: 200, body: { ...page, url: finalUrl } };
+}
+
+const json = (res, status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+
+const server = http.createServer(async (req, res) => {
+  // Seule la fenêtre Qwen Chat peut utiliser le serveur (bloque les autres sites et le DNS rebinding).
+  if (req.headers.host !== `127.0.0.1:${PORT}`) { res.writeHead(403); return res.end(); }
+  if (req.method === 'POST' && req.headers['x-qwen-chat'] !== '1') { res.writeHead(403); return res.end(); }
+
+  if (req.url === '/splash-status') return json(res, 200, { shown: appShown });
+  if (req.url === '/shown' && req.method === 'POST') { appShown = true; try { fs.writeFileSync(SHOWN_FLAG, '1'); } catch {} res.writeHead(204); return res.end(); }
+
+  // Instructions : lecture ET modification exigent la clé maîtresse.
+  if (req.url === '/instructions' && req.method === 'POST') {
+    try {
+      const a = JSON.parse(await readBody(req, 50000));
+      if (!instr.keyOk(a.key)) return json(res, 403, { ok: false, error: 'Clé invalide.' });
+      if (typeof a.text !== 'string') return json(res, 200, { ok: true, text: instr.read() });
+      if (!a.text.trim()) return json(res, 400, { ok: false, error: 'Instructions vides.' });
+      instr.write(a.text); return json(res, 200, { ok: true });
+    } catch { return json(res, 400, { ok: false, error: 'Requête invalide.' }); }
+  }
+
+  // Chat : relais vers Ollama ; les instructions secrètes sont ajoutées ici, jamais vues par l'interface.
+  if (req.url === '/chat' && req.method === 'POST') {
+    let a;
+    try { a = JSON.parse(await readBody(req, 20e6)); } catch { return json(res, 400, { error: 'Requête invalide.' }); }
+    const msgs = (Array.isArray(a.messages) ? a.messages : []).filter((m) => m && m.role !== 'system');
+    const sys = instr.read() + (a.extra ? '\n\n' + String(a.extra).slice(0, 4000) : '');
+    const body = JSON.stringify({ model: a.model, messages: [{ role: 'system', content: sys }, ...msgs], stream: true,
+      think: !!a.think, tools: a.tools, keep_alive: KEEP, options: { num_ctx: CTX } });
+    const up = http.request({ host: '127.0.0.1', port: 11434, path: '/api/chat', method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, (r) => {
+      res.writeHead(r.statusCode, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
+      r.pipe(res);
+    });
+    up.on('error', (e) => { if (!res.headersSent) json(res, 502, { error: e.message }); else res.end(); });
+    res.on('close', () => up.destroy()); // bouton Stop -> on coupe aussi la génération
+    return up.end(body);
+  }
+
+  // Exécution de code Python (outil d'agent).
+  if (req.url === '/tools/python' && req.method === 'POST') {
+    try {
+      const a = JSON.parse(await readBody(req, 200000));
+      const out = await runPython(String(a.code || ''), 20000);
+      return json(res, 200, out);
+    } catch (e) { return json(res, 400, { stdout: '', stderr: e.message, timedout: false }); }
+  }
+
+  if (req.url.startsWith('/web/')) {
+    try {
+      if (req.method === 'POST' && (req.url === '/web/search' || req.url === '/web/fetch')) {
+        const a = JSON.parse(await readBody(req, 10000));
+        const r = req.url === '/web/search'
+          ? await webSearch(String(a.query || '').slice(0, 300))
+          : await webFetch(String(a.url || '').slice(0, 2000));
+        return json(res, r.status, r.body);
+      }
+    } catch (e) { return json(res, 502, { error: e.message }); }
+    res.writeHead(404); return res.end();
+  }
+
+  if (req.url === '/history') {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(fs.existsSync(HISTORY) ? fs.readFileSync(HISTORY) : '[]');
+    }
+    if (req.method === 'POST') {
+      const chunks = []; let size = 0;
+      req.on('data', (c) => { size += c.length; if (size > 200e6) req.destroy(); else chunks.push(c); });
+      req.on('end', () => {
+        try {
+          const body = Buffer.concat(chunks).toString('utf8');
+          if (!Array.isArray(JSON.parse(body))) throw new Error('format');
+          fs.writeFileSync(HISTORY + '.tmp', body);
+          fs.renameSync(HISTORY + '.tmp', HISTORY); // écriture atomique
+          res.writeHead(204); res.end();
+        } catch { res.writeHead(400); res.end(); }
+      });
+      return;
+    }
+  }
+  const name = req.url === '/' ? 'index.html' : path.basename(req.url.split('?')[0]);
+  const file = path.join(DIR, name);
+  if (!TYPES[path.extname(file)] || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
+  // Jamais de cache : chaque ouverture charge la dernière version (pas besoin de F5).
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)], 'Cache-Control': 'no-store, must-revalidate' });
+  fs.createReadStream(file).pipe(res);
+});
+
+// Ferme l'ancienne instance (serveur node + sa fenêtre Edge) pour que la nouvelle prenne la place.
+function takeOver() {
+  const ps = `
+$me=${process.pid};
+# Tuer le node qui occupe le port ${PORT} (l'ancienne instance), sauf nous-mêmes.
+Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue |
+  ForEach-Object { if ($_.OwningProcess -ne $me) { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue } };
+# Fermer l'ancienne fenêtre Edge de DarkGPT (identifiée par l'URL de l'app).
+Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1:${PORT}*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };
+`;
+  try { require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 8000 }); } catch {}
+}
+
+let tookOver = false;
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE' && !tookOver) {
+    // Une instance tourne déjà : on la ferme et on reprend sa place (l'animation est déjà à l'écran).
+    tookOver = true; takeOver();
+    setTimeout(() => server.listen(PORT, '127.0.0.1', onListen), 1000);
+    return;
+  }
+  logErr('LISTEN', e); try { fs.writeFileSync(SHOWN_FLAG, '1'); } catch {} process.exit(1);
+});
+
+// Si la page n'a pas pu prévenir (ex. erreur), l'animation se ferme quand même.
+setTimeout(() => { appShown = true; try { fs.writeFileSync(SHOWN_FLAG, '1'); } catch {} }, 90000);
+
+// Le serveur écoute d'abord, PUIS on ouvre la fenêtre : impossible d'avoir « connexion refusée ».
+// L'animation flottante (topmost) couvre l'app pendant qu'Ollama et le modèle se chargent derrière,
+// et se ferme quand la page signale qu'elle est prête (/shown).
+function onListen() {
+  ensureSearx().catch((e) => logErr('SEARX', e));
+  // On ouvre la fenêtre quand le moteur est prêt (ou au pire après l'attente), pas avant :
+  // l'animation reste seule à l'écran pendant le vrai chargement.
+  ensureOllama()
+    .then((ok) => (ok ? preloadModel() : null)) // on attend que le modèle soit en mémoire
+    .catch((e) => logErr('OLLAMA', e))
+    .finally(() => openWindow());
+  // Filet : si quelque chose bloque, on ouvre quand même au bout de 85 s.
+  setTimeout(openWindow, 85000);
+}
+server.listen(PORT, '127.0.0.1', onListen);
