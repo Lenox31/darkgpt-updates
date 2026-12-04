@@ -469,7 +469,7 @@ $('#send').onclick = send;
 $('#new').onclick = () => { if (ctrl) return; cur = null; render(); $('#inp').focus(); };
 
 // ---------- Réglages Internet ----------
-$('#web').checked = localStorage.web === '1';
+$('#web').checked = localStorage.web !== '0';
 $('#web').onchange = (e) => (localStorage.web = e.target.checked ? '1' : '0');
 
 async function boot() {
