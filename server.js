@@ -12,7 +12,9 @@ process.on('unhandledRejection', (e) => logErr('REJ', e));
 
 const PORT = 11500;
 const DIR = __dirname;
-const OLLAMA_EXE = path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe');
+// Moteur embarqué (invisible, installé par setup) en priorité ; sinon un Ollama déjà présent sur le PC.
+const OLLAMA_EXE = [path.join(DIR, '..', 'engine', 'ollama.exe'), path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe'), path.join(process.env.ProgramFiles || '', 'Ollama', 'ollama.exe')]
+  .find((p) => fs.existsSync(p)) || path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe');
 const EDGE = [
   path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
   path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -101,8 +103,8 @@ function readBody(req, max) {
 const { execFile } = require('child_process');
 function pythonExe() {
   const cands = [
-    path.join(DIR, '..', 'searxng', 'venv', 'Scripts', 'python.exe'), // venv de l'app
     path.join(DIR, '..', 'python', 'python.exe'),                      // python embarqué (installeur)
+    path.join(DIR, '..', 'searxng', 'venv', 'Scripts', 'python.exe'), // venv (poste de dev)
     'python',
   ];
   return cands.find((p) => p === 'python' || fs.existsSync(p)) || 'python';
@@ -125,32 +127,56 @@ function runPython(code, timeoutMs = 20000) {
 
 // ---------- Recherche web gratuite : SearXNG installé sur ce PC ----------
 const SEARX_DIR = path.join(DIR, '..', 'searxng');
-const SEARX = 'http://127.0.0.1:8888';
+const SEARX = 'http://127.0.0.1:18888'; // port peu courant (8888 = Jupyter & co)
+const SEARX_LOG = path.join(SEARX_DIR, 'searx.log');
+// Python embarqué livré par l'installeur (aucun pip chez l'utilisateur) ; venv en repli (dev).
+const SEARX_PY = [path.join(DIR, '..', 'python', 'python.exe'), path.join(SEARX_DIR, 'venv', 'Scripts', 'python.exe')]
+  .find((p) => fs.existsSync(p)) || path.join(DIR, '..', 'python', 'python.exe');
 let searxProc = null;
 
 function searxUp() {
   return new Promise((res) => {
-    const r = http.get(SEARX + '/healthz', (x) => { x.resume(); res(x.statusCode < 500); });
+    // Exige la vraie réponse de SearXNG (« OK ») : un autre logiciel sur le port ne compte pas.
+    const r = http.get(SEARX + '/healthz', (x) => { let b = ''; x.on('data', (c) => (b += c)); x.on('end', () => res(x.statusCode === 200 && b.trim() === 'OK')); });
     r.on('error', () => res(false));
     r.setTimeout(2500, () => { r.destroy(); res(false); });
   });
 }
+
+// Démarre le processus SearXNG. Sa sortie est journalisée (diagnostic) et une sortie
+// prématurée est détectée pour pouvoir le relancer proprement au prochain appel.
+function spawnSearx() {
+  let out = 'ignore';
+  try { out = fs.openSync(SEARX_LOG, 'a'); } catch {}
+  const p = spawn(SEARX_PY, ['-m', 'searx.webapp'], {
+    cwd: path.join(SEARX_DIR, 'app'), windowsHide: true,
+    stdio: out === 'ignore' ? 'ignore' : ['ignore', out, out],
+    env: { ...process.env, SEARXNG_SETTINGS_PATH: path.join(SEARX_DIR, 'settings.yml'), SEARXNG_PORT: '18888', PYTHONPATH: path.join(SEARX_DIR, 'winshim') },
+  });
+  p.on('exit', (code) => { searxCrashes++; logErr('SEARX', new Error('searx arrêté (code=' + code + ')')); if (searxProc === p) searxProc = null; });
+  p.on('error', (e) => { searxCrashes++; logErr('SEARX', e); if (searxProc === p) searxProc = null; });
+  return p;
+}
+
+// Après 3 plantages, SearXNG est considéré hors service pour cette session :
+// la recherche passe directement par le secours, sans faire attendre l'utilisateur.
+let searxCrashes = 0;
 let searxStarting = null;
 async function ensureSearx() {
   if (await searxUp()) return true;
-  const py = path.join(SEARX_DIR, 'venv', 'Scripts', 'python.exe');
-  if (!fs.existsSync(py)) return false;
+  if (!fs.existsSync(SEARX_PY) || searxCrashes >= 3) return false;
   // Un seul démarrage à la fois : les appels concurrents attendent le même.
   if (!searxStarting) {
     searxStarting = (async () => {
-      if (!searxProc || searxProc.exitCode !== null) {
-        searxProc = spawn(py, ['-m', 'searx.webapp'], {
-          cwd: path.join(SEARX_DIR, 'app'), windowsHide: true, stdio: 'ignore',
-          env: { ...process.env, SEARXNG_SETTINGS_PATH: path.join(SEARX_DIR, 'settings.yml'), PYTHONPATH: path.join(SEARX_DIR, 'winshim') },
-        });
+      if (!searxProc) searxProc = spawnSearx();
+      // Démarrage à froid parfois long sous charge (le modèle de 20 Go se charge en parallèle).
+      // On patiente jusqu'à ~90 s et on relance si le processus est mort entre-temps.
+      for (let i = 0; i < 180; i++) {
+        if (await searxUp()) return true;
+        if (searxCrashes >= 3) return false;
+        if (!searxProc) searxProc = spawnSearx();
+        await new Promise((r) => setTimeout(r, 500));
       }
-      // Démarrage à froid parfois long (jusqu'à ~1 min sous charge pendant que le modèle charge).
-      for (let i = 0; i < 120; i++) { if (await searxUp()) return true; await new Promise((r) => setTimeout(r, 500)); }
       return false;
     })().finally(() => { searxStarting = null; });
   }
@@ -158,14 +184,42 @@ async function ensureSearx() {
 }
 process.on('exit', () => { if (searxProc && searxProc.exitCode === null) searxProc.kill(); });
 
-async function webSearch(query) {
-  if (!(await ensureSearx())) return { status: 503, body: { error: 'Le moteur de recherche local (SearXNG) ne démarre pas.' } };
+// Recherche de secours directe (sans SearXNG) : utilisée si le moteur local est indisponible ou vide.
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const strip = (h) => decodeEnt(String(h).replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+async function bingSearch(query) {
+  const r = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=fr&cc=FR`, {
+    headers: { 'User-Agent': UA, 'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8' }, signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error('bing ' + r.status);
+  const out = [];
+  for (const b of (await r.text()).split('<li class="b_algo"').slice(1)) {
+    const a = b.match(/<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/); if (!a) continue;
+    let url = decodeEnt(a[1]); const m = url.match(/[?&]u=a1([^&]+)/);
+    if (/bing\.com\/ck\//.test(url) && m) { try { url = Buffer.from(m[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString(); } catch {} }
+    if (!/^https?:\/\//.test(url)) continue;
+    const p = b.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+    out.push({ title: strip(a[2]), url, content: strip(p ? p[1] : '') });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+async function searxSearch(query) {
+  if (!(await ensureSearx())) throw new Error('SearXNG indisponible');
   const r = await fetch(`${SEARX}/search?format=json&language=fr&q=${encodeURIComponent(query)}`, {
     headers: { 'X-Real-IP': '127.0.0.1' }, signal: AbortSignal.timeout(25000),
   });
-  if (!r.ok) return { status: 502, body: { error: `Moteur de recherche : erreur ${r.status}` } };
+  if (!r.ok) throw new Error('SearXNG ' + r.status);
   const d = await r.json();
-  const results = (d.results || []).slice(0, 6).map((x) => ({ title: x.title, url: x.url, content: x.content || '' }));
+  return (d.results || []).slice(0, 6).map((x) => ({ title: x.title, url: x.url, content: x.content || '' }));
+}
+async function webSearch(query) {
+  let results = [], why = '';
+  try { results = await searxSearch(query); } catch (e) { why = e.message; logErr('SEARCH', e); }
+  if (!results.length) {
+    try { results = await bingSearch(query); } catch (e) { why += ' / ' + e.message; logErr('SEARCH-FB', e); }
+  }
+  if (!results.length && why) return { status: 502, body: { error: 'Recherche Internet impossible (connexion ?) : ' + why } };
   return { status: 200, body: { results } };
 }
 
