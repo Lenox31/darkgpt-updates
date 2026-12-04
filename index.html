@@ -473,6 +473,8 @@ $('#web').checked = localStorage.web !== '0';
 $('#web').onchange = (e) => (localStorage.web = e.target.checked ? '1' : '0');
 
 async function boot() {
+  // Lien permanent avec le serveur : il s'arrête quand cette fenêtre se ferme (et seulement là).
+  try { new EventSource('/live'); } catch {}
   await loadHistory(); render();
   for (let i = 0; i < 80; i++) { if (await loadModels()) break; await new Promise((r) => setTimeout(r, 500)); }
   // Prévient le serveur : la fenêtre de l'app est prête -> l'animation de lancement se ferme.

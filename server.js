@@ -66,11 +66,27 @@ function screenCenter() {
 let appShown = false;
 const SHOWN_FLAG = path.join(DIR, '.app-ready');
 try { fs.unlinkSync(SHOWN_FLAG); } catch {} // repart propre à chaque démarrage
+// Durée de vie : le serveur tourne tant qu'une fenêtre DarkGPT est connectée à /live.
+// On ne se fie PAS à la fin du processus Edge lancé : Edge se relance parfois lui-même
+// (mise à jour, transfert à une instance existante). L'ancien code arrêtait alors le serveur
+// alors que la fenêtre s'ouvrait quand même -> « échec de connexion » + animation bloquée.
+const liveClients = new Set();
+let everLive = false, edgeExited = false, idleTimer = null;
+function scheduleIdleExit() {
+  clearTimeout(idleTimer);
+  if (liveClients.size) return;
+  // Fenêtre fermée : 15 s de grâce (rechargement, sortie de veille). Jamais connectée alors
+  // qu'Edge est terminé : 120 s (page lente à s'ouvrir), puis arrêt pour ne pas rester orphelin.
+  const wait = everLive ? 15000 : edgeExited ? 120000 : 0;
+  if (wait) idleTimer = setTimeout(() => { if (!liveClients.size) process.exit(0); }, wait);
+}
+setInterval(() => { for (const r of liveClients) r.write(': ping\n\n'); }, 25000).unref();
+
 let windowOpened = false;
 function openWindow() {
   if (windowOpened) return; windowOpened = true; // jamais deux fois
   const url = `http://127.0.0.1:${PORT}/`;
-  if (!EDGE) { spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref(); return; }
+  if (!EDGE) { spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); return; }
   const profile = path.join(DIR, '.edge-profile');
   // Purge la session restaurable d'Edge : il ne rouvrira jamais un ancien onglet (ex. page d'erreur).
   for (const f of ['Current Session', 'Current Tabs', 'Last Session', 'Last Tabs']) {
@@ -80,7 +96,12 @@ function openWindow() {
   const args = [`--app=${url}`, `--user-data-dir=${profile}`, `--window-size=${W},${H}`, '--no-first-run'];
   if (pos) args.push(`--window-position=${pos[0]},${pos[1]}`);
   const p = spawn(EDGE, args, { stdio: 'ignore' });
-  p.on('exit', () => process.exit(0)); // fenêtre fermée -> on arrête le serveur
+  const t0 = Date.now();
+  p.on('exit', (code) => {
+    edgeExited = true;
+    logErr('EDGE', `processus Edge terminé après ${Date.now() - t0} ms (code ${code}), fenêtres connectées : ${liveClients.size}`);
+    scheduleIdleExit();
+  });
 }
 
 // Instructions système verrouillées (modifiables seulement avec la clé maîtresse).
@@ -311,6 +332,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && req.headers['x-qwen-chat'] !== '1') { res.writeHead(403); return res.end(); }
 
   if (req.url === '/splash-status') return json(res, 200, { shown: appShown });
+  if (req.url === '/live' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+    res.write('retry: 2000\n\n');
+    liveClients.add(res); everLive = true; clearTimeout(idleTimer);
+    req.on('close', () => { liveClients.delete(res); scheduleIdleExit(); });
+    return;
+  }
   if (req.url === '/shown' && req.method === 'POST') { appShown = true; try { fs.writeFileSync(SHOWN_FLAG, '1'); } catch {} res.writeHead(204); return res.end(); }
 
   // Instructions : lecture ET modification exigent la clé maîtresse.
