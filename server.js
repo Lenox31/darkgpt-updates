@@ -324,6 +324,155 @@ async function webFetch(url) {
   return { status: 200, body: { ...page, url: finalUrl } };
 }
 
+// ---------- Génération d'image : FLUX.1-schnell via stable-diffusion.cpp ({app}\imagegen) ----------
+const IMG = { root: path.join(DIR, '..', 'imagegen') };
+const sdBin = () => ['sd-cli.exe', 'sd.exe'].map((n) => path.join(IMG.root, 'bin', n)).find((p) => fs.existsSync(p));
+IMG.models = path.join(IMG.root, 'models');
+IMG.out = path.join(IMG.root, 'out');
+let imgBusy = Promise.resolve();
+
+// Installation du générateur d'images s'il manque (mise à jour obligatoire proposée par l'interface).
+const SD_REL = 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1195-f036d77/';
+const HF = 'https://huggingface.co/';
+const IMG_MODELS = [
+  ['clip_l.safetensors', HF + 'comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors'],
+  ['ae.safetensors', HF + 'Comfy-Org/Lumina-Image-2/resolve/main/split_files/vae/ae.safetensors'],
+  ['t5xxl-Q8_0.gguf', HF + 'city96/t5-v1_1-xxl-encoder-gguf/resolve/main/t5-v1_1-xxl-encoder-Q8_0.gguf'],
+  ['flux1-schnell-Q8_0.gguf', HF + 'city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q8_0.gguf'],
+];
+const imgInstalled = () => !!sdBin() && IMG_MODELS.every(([f]) => fs.existsSync(path.join(IMG.models, f)));
+const imgSetup = { running: false, pct: 0, msg: '', error: '' };
+
+const psRun = (cmd, timeout) => new Promise((ok, ko) => require('child_process').execFile('powershell.exe',
+  ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout }, (e, out) => (e ? ko(e) : ok(String(out).trim()))));
+
+// Téléchargement avec reprise (.part + Range), relances et détection de blocage.
+async function download(url, dst, onBytes) {
+  const part = dst + '.part';
+  for (let tryN = 1; ; tryN++) {
+    try {
+      const have = fs.existsSync(part) ? fs.statSync(part).size : 0;
+      onBytes(have, true);
+      const ctrl = new AbortController(); let stall = setTimeout(() => ctrl.abort(), 90000);
+      const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'DarkGPT', ...(have ? { Range: `bytes=${have}-` } : {}) } });
+      if (r.status === 416) { clearTimeout(stall); break; } // déjà complet
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const append = have && r.status === 206;
+      if (!append) onBytes(0, true);
+      const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
+      try {
+        for await (const chunk of r.body) {
+          clearTimeout(stall); stall = setTimeout(() => ctrl.abort(), 90000);
+          if (!out.write(chunk)) await new Promise((res) => out.once('drain', res));
+          onBytes(chunk.length);
+        }
+      } finally { clearTimeout(stall); await new Promise((res) => out.end(res)); }
+      break;
+    } catch (e) {
+      logErr('IMGDL', `${url} essai ${tryN} : ${e.message}`);
+      if (tryN >= 6) throw new Error('téléchargement impossible, vérifie ta connexion Internet');
+      await new Promise((res) => setTimeout(res, 3000 * tryN));
+    }
+  }
+  fs.renameSync(part, dst);
+}
+
+async function installImageGen() {
+  Object.assign(imgSetup, { running: true, pct: 0, msg: 'Préparation…', error: '' });
+  try {
+    const bin = path.join(IMG.root, 'bin');
+    fs.mkdirSync(bin, { recursive: true }); fs.mkdirSync(IMG.models, { recursive: true });
+    const jobs = [];
+    if (!sdBin()) {
+      let nv = false;
+      try { nv = /NVIDIA/i.test(await psRun('(Get-CimInstance Win32_VideoController).Name -join ";"', 20000)); } catch {}
+      const zips = nv ? ['sd-master-f036d77-bin-win-cuda12-x64.zip', 'cudart-sd-bin-win-cu12-x64.zip'] : ['sd-master-f036d77-bin-win-vulkan-x64.zip'];
+      for (const z of zips) jobs.push({ label: 'moteur d’images', url: SD_REL + z, dst: path.join(IMG.root, z), zip: true });
+    }
+    for (const [f, url] of IMG_MODELS) if (!fs.existsSync(path.join(IMG.models, f))) jobs.push({ label: 'FLUX.1-schnell', url, dst: path.join(IMG.models, f) });
+    // Tailles réelles pour une progression globale juste.
+    for (const j of jobs) {
+      try { j.size = Number((await fetch(j.url, { method: 'HEAD', headers: { 'User-Agent': 'DarkGPT' } })).headers.get('content-length')) || 0; } catch { j.size = 0; }
+    }
+    const total = jobs.reduce((s, j) => s + (j.size || 1e8), 0) || 1;
+    let doneBefore = 0;
+    for (const j of jobs) {
+      let cur = 0;
+      await download(j.url, j.dst, (n, reset) => {
+        cur = reset ? n : cur + n;
+        imgSetup.pct = Math.min(99, Math.floor((100 * (doneBefore + cur)) / total));
+        imgSetup.msg = `Téléchargement du ${j.label} · ${(((doneBefore + cur)) / 1e9).toFixed(1)} / ${(total / 1e9).toFixed(1)} Go`;
+      });
+      doneBefore += j.size || cur;
+      if (j.zip) {
+        imgSetup.msg = 'Installation du moteur d’images…';
+        await psRun(`Expand-Archive -LiteralPath '${j.dst.replace(/'/g, "''")}' -DestinationPath '${bin.replace(/'/g, "''")}' -Force`, 300000);
+        fs.unlinkSync(j.dst);
+      }
+    }
+    if (!imgInstalled()) throw new Error('fichiers manquants après l’installation');
+    Object.assign(imgSetup, { pct: 100, msg: 'Terminé' });
+  } catch (e) {
+    logErr('IMGSETUP', e);
+    imgSetup.error = e.message || String(e);
+  } finally { imgSetup.running = false; }
+}
+
+// Ferme la fenêtre DarkGPT et arrête le serveur (« Plus tard » sur la mise à jour obligatoire).
+function quitApp() {
+  psRun(`Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1:${PORT}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`, 8000)
+    .catch(() => {}).finally(() => process.exit(0));
+}
+
+// Libère la VRAM : décharge les modèles Ollama (ils se rechargent seuls au prochain message).
+async function unloadLLMs() {
+  try {
+    const { models = [] } = await (await fetch('http://127.0.0.1:11434/api/ps')).json();
+    await Promise.all(models.map((m) => fetch('http://127.0.0.1:11434/api/generate', { method: 'POST',
+      body: JSON.stringify({ model: m.name, keep_alive: 0 }) }).then((r) => r.text())));
+    // Le déchargement est asynchrone : on attend que la VRAM soit vraiment rendue (sinon sd bascule sur CPU, ~10x plus lent).
+    for (let i = 0; models.length && i < 60; i++) {
+      const ps = await (await fetch('http://127.0.0.1:11434/api/ps')).json();
+      if (!ps.models?.length) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } catch {}
+}
+
+function genImage(a) {
+  const run = imgBusy.then(async () => {
+    const prompt = String(a.prompt || '').trim().slice(0, 2000);
+    if (!prompt) throw new Error('prompt vide');
+    const bin = sdBin();
+    if (!bin || !imgInstalled()) throw new Error('générateur d’images non installé : relance DarkGPT pour faire la mise à jour');
+    const snap = (v, d) => Math.min(1536, Math.max(256, Math.round((Number(v) || d) / 64) * 64));
+    const W = snap(a.width, 1024), H = snap(a.height, 1024);
+    const steps = Math.min(8, Math.max(1, Math.round(Number(a.steps) || 4)));
+    const seed = Number.isInteger(a.seed) ? a.seed : Math.floor(Math.random() * 2 ** 31);
+    fs.mkdirSync(IMG.out, { recursive: true });
+    const name = `${Date.now()}-${seed}.png`;
+    await unloadLLMs();
+    const m = (f) => path.join(IMG.models, f);
+    const args = ['--diffusion-model', m('flux1-schnell-Q8_0.gguf'), '--vae', m('ae.safetensors'),
+      '--clip_l', m('clip_l.safetensors'), '--t5xxl', m('t5xxl-Q8_0.gguf'),
+      '-p', prompt, '--cfg-scale', '1.0', '--sampling-method', 'euler', '--steps', String(steps),
+      '-W', String(W), '-H', String(H), '-s', String(seed), '--backend', 'te=cpu', '--flash-attn', 'off,diffusion=on',
+      '-o', path.join(IMG.out, name)];
+    const t0 = Date.now();
+    await new Promise((ok, ko) => {
+      let err = '';
+      const p = spawn(bin, args, { cwd: path.dirname(bin), windowsHide: true });
+      p.stdout.on('data', () => {}); p.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
+      const kill = setTimeout(() => p.kill(), 600000);
+      p.on('error', ko);
+      p.on('close', (code) => { clearTimeout(kill); code === 0 && fs.existsSync(path.join(IMG.out, name)) ? ok() : ko(new Error(`sd a échoué (code ${code}) ${err.trim().split('\n').pop() || ''}`)); });
+    });
+    return { url: '/img/' + name, width: W, height: H, steps, seed, seconds: Math.round((Date.now() - t0) / 1000) };
+  });
+  imgBusy = run.catch(() => {});
+  return run;
+}
+
 const json = (res, status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
 
 const server = http.createServer(async (req, res) => {
@@ -390,6 +539,28 @@ const server = http.createServer(async (req, res) => {
       }
     } catch (e) { return json(res, 502, { error: e.message }); }
     res.writeHead(404); return res.end();
+  }
+
+  // Générateur d'images : état / installation / fermeture si l'utilisateur reporte.
+  if (req.url === '/imagegen/status' && req.method === 'GET') return json(res, 200, { installed: imgInstalled(), ...imgSetup });
+  if (req.url === '/imagegen/install' && req.method === 'POST') {
+    if (!imgSetup.running && !imgInstalled()) installImageGen();
+    return json(res, 200, { ok: true });
+  }
+  if (req.url === '/quit' && req.method === 'POST') { json(res, 200, { ok: true }); return setTimeout(quitApp, 200); }
+
+  // Génération d'image FLUX.1-schnell (outil d'agent).
+  if (req.url === '/tools/image' && req.method === 'POST') {
+    try {
+      const a = JSON.parse(await readBody(req, 20000));
+      return json(res, 200, await genImage(a));
+    } catch (e) { return json(res, 500, { error: e.message }); }
+  }
+  if (req.url.startsWith('/img/') && req.method === 'GET') {
+    const f = path.join(IMG.out, path.basename(req.url.split('?')[0]));
+    if (!f.endsWith('.png') || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=31536000, immutable' });
+    return fs.createReadStream(f).pipe(res);
   }
 
   if (req.url === '/history') {

@@ -103,6 +103,15 @@ background:linear-gradient(90deg,#fff,#ff6b6b,#fff);background-size:200% 100%;-w
 @keyframes sp-slide{0%{transform:translateX(-130%)}100%{transform:translateX(330%)}}
 @media (prefers-reduced-motion:reduce){#splash *{animation-duration:3s!important}}
 ::-webkit-scrollbar{width:10px}::-webkit-scrollbar-thumb{background:rgba(139,0,0,.55);border-radius:5px}::-webkit-scrollbar-track{background:transparent}
+.steps img.gen{display:block;max-width:min(100%,640px);border-radius:10px;margin:8px 0}
+#upd{display:none;position:fixed;inset:0;z-index:50;background:#000d;align-items:center;justify-content:center}
+#upd .card{background:linear-gradient(180deg,#170909,#240709);border:1px solid rgba(212,22,29,.45);border-radius:18px;padding:26px;width:440px;box-shadow:0 10px 40px #000c;text-align:center}
+#upd img{width:64px;height:64px}#upd h3{margin:10px 0 6px}#upd p{color:var(--mut);margin:6px 0 16px;line-height:1.45}
+#upd .bar{height:8px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;margin:14px 0 8px}
+#upd .bar div{height:100%;width:0;background:var(--red3);transition:width .4s}
+#upd .btns{display:flex;justify-content:center;gap:10px;margin-top:8px}
+#upd button{border:0;border-radius:999px;padding:9px 18px;font:inherit;cursor:pointer;color:var(--txt);background:rgba(255,255,255,.1)}
+#upd button.go{background:var(--red3);color:#fff;font-weight:700}
 </style>
 </head>
 <body>
@@ -129,6 +138,13 @@ background:linear-gradient(90deg,#fff,#ff6b6b,#fff);background-size:200% 100%;-w
   </main>
 </div>
 <div id="ctx"><div>🗑 Supprimer</div></div>
+<div id="upd"><div class="card">
+  <img src="logo.png" alt="">
+  <h3 id="updTitle">Mise à jour disponible</h3>
+  <p id="updText">Une mise à jour <b>indispensable</b> est disponible : elle ajoute la génération d’images (FLUX.1-schnell, environ 18 Go à télécharger). Elle est nécessaire pour utiliser DarkGPT.</p>
+  <div id="updProg" style="display:none"><div class="bar"><div id="updBar"></div></div><p id="updMsg" style="margin:0 0 6px"></p></div>
+  <div class="btns" id="updBtns"><button id="updLater">Plus tard</button><button class="go" id="updGo">Mettre à jour</button></div>
+</div></div>
 <div id="dlg"><div class="card">
   <h3>Supprimer cette discussion ?</h3>
   <p><b id="dlgTitle"></b><br><br>⚠️ Cette action est <b>irréversible</b> : la discussion sera définitivement effacée et ne pourra pas être récupérée.</p>
@@ -227,7 +243,7 @@ function msgEl(m) {
 function fill(b, m) {
   if (m.role === 'user') { b.textContent = m.content; return; }
   let h = '';
-  if (m.steps?.length) h += '<div class="steps">' + m.steps.map((s) => { const ic = s.kind === 'python' ? '🐍 Exécuté' : s.kind === 'fetch' ? '📄 Lu' : '🔎 Recherché'; return `<div class="${s.ok ? '' : 'bad'}">${ic} : ${esc(String(s.arg))}${s.kind === 'search' && s.ok ? ` <span>(${s.n} résultats)</span>` : ''}${s.ok ? '' : ' <span>(échec)</span>'}</div>`; }).join('') + '</div>';
+  if (m.steps?.length) h += '<div class="steps">' + m.steps.map((s) => { if (s.kind === 'image') return `<div class="${s.ok ? '' : 'bad'}">🎨 Image : ${esc(String(s.arg))}${s.ok ? '' : ' <span>(échec)</span>'}</div>` + (s.url ? `<img class="gen" src="${esc(s.url)}" alt="">` : ''); const ic = s.kind === 'python' ? '🐍 Exécuté' : s.kind === 'fetch' ? '📄 Lu' : '🔎 Recherché'; return `<div class="${s.ok ? '' : 'bad'}">${ic} : ${esc(String(s.arg))}${s.kind === 'search' && s.ok ? ` <span>(${s.n} résultats)</span>` : ''}${s.ok ? '' : ' <span>(échec)</span>'}</div>`; }).join('') + '</div>';
   if (m.thinking) h += `<details class="think"${m.content ? '' : ' open'}><summary>💭 Réflexion</summary><div>${esc(m.thinking)}</div></details>`;
   h += m.content ? md(m.content) : (m.thinking ? '' : '<span class="dots"></span>');
   b.innerHTML = h;
@@ -315,6 +331,7 @@ const TOOL_PY = { type: 'function', function: { name: 'run_python', description:
 const TOOL_SEARCH = { type: 'function', function: { name: 'web_search', description: 'Cherche sur Internet. Renvoie les meilleurs résultats (titre, URL, extrait). À utiliser pour l\'actualité, les faits récents ou tout ce que tu ne sais pas avec certitude.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'La recherche à faire' } }, required: ['query'] } } };
 const TOOL_FETCH = { type: 'function', function: { name: 'web_fetch', description: 'Lit le contenu texte d\'une page web à partir de son URL, pour avoir plus de détails qu\'un extrait de recherche.', parameters: { type: 'object', properties: { url: { type: 'string', description: 'URL complète de la page (https://...)' } }, required: ['url'] } } };
 const WEB_CTX = 8192; // assez de mémoire pour lire des résultats de recherche
+const TOOL_IMG = { type: 'function', function: { name: 'generate_image', description: 'Génère une image avec FLUX.1-schnell à partir d’une description et l’affiche directement à l’utilisateur. Écris le prompt en ANGLAIS, détaillé (sujet, style, éclairage, cadrage).', parameters: { type: 'object', properties: { prompt: { type: 'string', description: 'Description détaillée de l’image, en anglais' }, width: { type: 'integer', description: 'Largeur en px (256-1536, défaut 1024)' }, height: { type: 'integer', description: 'Hauteur en px (256-1536, défaut 1024)' } }, required: ['prompt'] } } };
 const MAX_TOOL_ROUNDS = 12; // boucle d'agent : enchaîne recherche + exécution + vérification
 const cut = (s, n) => (s && s.length > n ? s.slice(0, n) + '…' : s || '');
 const fail = (why) => `ÉCHEC : ${why}\nTu n'as obtenu AUCUNE information d'Internet. N'invente rien : dis clairement à l'utilisateur que la recherche a échoué et pourquoi.`;
@@ -338,6 +355,20 @@ async function runTool(call) {
     } catch (e) {
       if (e.name === 'AbortError') throw e;
       return { step, text: 'ÉCHEC exécution : ' + e.message };
+    }
+  }
+  if (name === 'generate_image') {
+    const step = { kind: 'image', arg: cut(String(args.prompt || ''), 120), ok: false };
+    if (!args.prompt) return { step, text: 'ÉCHEC : aucun prompt fourni.' };
+    try {
+      const r = await fetch('/tools/image', { method: 'POST', signal: ctrl.signal, headers: { 'X-Qwen-Chat': '1' }, body: JSON.stringify(args) });
+      const d = await r.json();
+      if (!r.ok) return { step, text: 'ÉCHEC génération : ' + (d.error || r.status) };
+      step.ok = true; step.url = d.url;
+      return { step, text: `Image générée (${d.width}x${d.height}, seed ${d.seed}, ${d.seconds} s) et DÉJÀ affichée à l'utilisateur. N'insère pas de lien ni de markdown d'image ; décris-la brièvement si utile.` };
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      return { step, text: 'ÉCHEC génération : ' + e.message };
     }
   }
   const route = name === 'web_search' ? 'search' : name === 'web_fetch' ? 'fetch' : null;
@@ -368,7 +399,7 @@ async function attempt(history, bot, bub, think, prefill, web) {
   }
   if (prefill) msgs = [...msgs, { role: 'assistant', content: prefill }];
   // Outils d'agent : l'exécution de code est TOUJOURS dispo ; le web seulement si activé.
-  const activeTools = prefill ? null : [TOOL_PY, ...(web ? [TOOL_SEARCH, TOOL_FETCH] : [])];
+  const activeTools = prefill ? null : [TOOL_PY, TOOL_IMG, ...(web ? [TOOL_SEARCH, TOOL_FETCH] : [])];
   bot.content = prefill || ''; bot.thinking = ''; bot.steps = [];
   let tps = 0;
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
@@ -404,7 +435,7 @@ async function attempt(history, bot, bub, think, prefill, web) {
     msgs = [...msgs, { role: 'assistant', content: said, tool_calls: calls }];
     for (const c of calls) {
       const nm = c.function?.name;
-      $('#status').textContent = nm === 'run_python' ? 'Exécute du code…' : nm === 'web_fetch' ? 'Lit une page web…' : 'Cherche sur Internet…';
+      $('#status').textContent = nm === 'run_python' ? 'Exécute du code…' : nm === 'generate_image' ? 'Génère l’image…' : nm === 'web_fetch' ? 'Lit une page web…' : 'Cherche sur Internet…';
       const { step, text } = await runTool(c);
       bot.steps.push(step); fill(bub, bot);
       msgs.push({ role: 'tool', tool_name: c.function?.name, content: text });
@@ -421,7 +452,7 @@ async function generate() {
   const history = cur.messages.slice(0, -1).map(({ role, content }) => ({ role, content }));
   const web = $('#web').checked;
   // Mode agent : planifie, utilise les outils, vérifie — toujours actif.
-  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible.`;
+  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible. Si l'utilisateur demande une image, un dessin ou une illustration, utilise generate_image.`;
   if (web) {
     const today = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
     chatExtra += `\n\nNous sommes le ${today}. Tu as aussi accès à Internet : web_search (chercher) et web_fetch (lire une page). Utilise-les dès que la question porte sur l'actualité, des faits récents, des prix, des versions, ou tout ce que tu ne sais pas avec certitude. Termine alors par une liste « Sources » avec les URL utilisées.`;
@@ -432,7 +463,7 @@ async function generate() {
   try {
     res = await attempt(history, bot, bub, $('#think').checked, null, web);
     // Pas de nouvel essai forcé si une recherche a échoué : il doit pouvoir dire « je n'ai pas trouvé ».
-    const webFailed = bot.steps?.some((s) => s.kind !== 'python' && !s.ok);
+    const webFailed = bot.steps?.some((s) => s.kind !== 'python' && s.kind !== 'image' && !s.ok);
     for (let i = 0; res.refused && !webFailed && i < PREFILLS.length; i++) {
       $('#status').textContent = `Refus détecté, nouvel essai ${i + 1}/${PREFILLS.length}…`;
       res = await attempt(history, bot, bub, false, PREFILLS[i], web);
@@ -480,6 +511,33 @@ async function boot() {
   // Prévient le serveur : la fenêtre de l'app est prête -> l'animation de lancement se ferme.
   fetch('/shown', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {});
   $('#inp').focus();
+  checkImageGen();
+}
+
+// Mise à jour obligatoire : installe le générateur d'images s'il manque, sinon l'app reste fermée.
+async function checkImageGen() {
+  let s; try { s = await (await fetch('/imagegen/status')).json(); } catch { return; }
+  if (s.installed) return;
+  const show = (busy) => { $('#updProg').style.display = busy ? '' : 'none'; $('#updBtns').style.display = busy ? 'none' : 'flex'; };
+  $('#upd').style.display = 'flex';
+  $('#updLater').onclick = () => { $('#updText').textContent = 'Fermeture…'; $('#updBtns').style.display = 'none'; fetch('/quit', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {}); };
+  const poll = async () => {
+    try { s = await (await fetch('/imagegen/status')).json(); } catch { return setTimeout(poll, 1500); }
+    $('#updBar').style.width = s.pct + '%'; $('#updMsg').textContent = s.msg ? `${s.msg} · ${s.pct} %` : '';
+    if (s.installed) { $('#upd').style.display = 'none'; $('#status').textContent = '✅ Mise à jour terminée : génération d’images disponible.'; $('#inp').focus(); return; }
+    if (s.error && !s.running) {
+      $('#updTitle').textContent = 'La mise à jour a échoué'; $('#updText').textContent = s.error + '. Tu peux réessayer (le téléchargement reprend où il s’était arrêté).';
+      $('#updGo').textContent = 'Réessayer'; show(false); return;
+    }
+    setTimeout(poll, 1000);
+  };
+  $('#updGo').onclick = async () => {
+    $('#updTitle').textContent = 'Mise à jour en cours…'; $('#updText').textContent = 'Ne ferme pas DarkGPT. L’app se lancera automatiquement à la fin.';
+    show(true);
+    await fetch('/imagegen/install', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {});
+    poll();
+  };
+  if (s.running) $('#updGo').onclick(); // installation déjà en cours (fenêtre rechargée)
 }
 boot();
 </script>
