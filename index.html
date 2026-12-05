@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <title>DarkGPT</title>
 <link rel="icon" href="icon.ico?v=3">
+<link rel="stylesheet" href="temml.css">
+<script src="temml.min.js"></script>
 <style>
 :root{--bg:#0b0707;--side:rgba(10,6,6,.82);--panel:rgba(20,8,9,.78);--line:rgba(255,255,255,.08);--txt:#f4eeee;--mut:#a89293;
 --red:#8b0000;--red2:#b30f14;--red3:#d4161d;--a1:#8b0000;--a2:#d4161d}
@@ -56,6 +58,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .bub code{font-family:Consolas,monospace;font-size:13.5px}
 .bub :not(pre)>code{background:#070404;padding:1px 5px;border-radius:4px}
 .bub a{color:#ff6b6b}
+.bub math{font-size:1.15em}.bub math.tml-display{margin:.5em 0;overflow-x:auto;overflow-y:hidden;padding:2px 0}
 .copy{position:absolute;top:6px;right:6px;background:var(--red);border:0;color:#fff;border-radius:999px;font-size:12px;padding:3px 10px;cursor:pointer}
 details.think{margin-bottom:8px;color:var(--mut);font-size:13.5px}
 details.think summary{cursor:pointer;user-select:none}
@@ -112,6 +115,11 @@ background:linear-gradient(90deg,#fff,#ff6b6b,#fff);background-size:200% 100%;-w
 #upd .btns{display:flex;justify-content:center;gap:10px;margin-top:8px}
 #upd button{border:0;border-radius:999px;padding:9px 18px;font:inherit;cursor:pointer;color:var(--txt);background:rgba(255,255,255,.1)}
 #upd button.go{background:var(--red3);color:#fff;font-weight:700}
+.cuask{margin-top:10px;padding:12px 14px;border:1px solid rgba(212,22,29,.55);border-radius:12px;background:rgba(0,0,0,.4);font-size:14px}
+.cuask .sub{color:var(--mut);font-size:13px}.cuask .plan{max-height:260px;overflow:auto}
+.cuask .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+.cuask button{border:0;border-radius:999px;padding:6px 14px;font:inherit;font-size:13px;cursor:pointer;color:var(--txt);background:rgba(255,255,255,.1)}
+.cuask button.yes{background:var(--red3);color:#fff;font-weight:700}
 </style>
 </head>
 <body>
@@ -124,13 +132,20 @@ background:linear-gradient(90deg,#fff,#ff6b6b,#fff);background-size:200% 100%;-w
       <label style="display:none">Modèle<select id="model"></select></label>
       <label><input type="checkbox" id="think" checked> Réflexion (plus lent, plus malin)</label>
       <label><input type="checkbox" id="web"> 🌐 Accès Internet</label>
+      <label><input type="checkbox" id="pc"> 🖥️ Contrôle du PC</label>
+      <label title="Quand DarkGPT contrôle le PC, quand doit-il vous demander ?">Permissions du contrôle du PC<select id="cuMode">
+        <option value="auto">Auto · demande avant une action sensible</option>
+        <option value="ask">Toujours demander · chaque action</option>
+        <option value="plan">Plan · valide le plan avant d’agir</option>
+        <option value="yolo">Sans permission · ne demande jamais</option>
+      </select></label>
     </div>
   </aside>
   <main>
     <div id="msgs"></div>
     <footer>
       <div class="box">
-        <textarea id="inp" rows="1" placeholder="Écris ton message…" title="Entrée pour envoyer, Maj+Entrée pour aller à la ligne"></textarea>
+        <textarea id="inp" rows="1" placeholder="Écrivez votre message…" title="Entrée pour envoyer, Maj+Entrée pour aller à la ligne"></textarea>
         <button id="send" title="Envoyer">&#x2191;</button>
       </div>
       <div class="status" id="status"></div>
@@ -170,10 +185,20 @@ function inline(s) {
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
 }
+// Formules LaTeX ($…$, $$…$$, \(…\), \[…\]) -> vraie notation mathématique (MathML natif via temml.min.js, local).
+// $ en ligne : pas d'espace juste après l'ouverture ni avant la fermeture, pas de chiffre après -> « 5 $ et 10 $ » reste du texte.
+const MATH_RE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$(?=[^\s$])((?:\\.|[^$\\\n])+?)(?<=[^\s\\])\$(?!\d)/g;
+function tex(src, display) {
+  if (!window.temml) return esc(display ? `$$${src}$$` : `$${src}$`); // moteur absent : texte brut
+  try { return temml.renderToString(src.trim(), { displayMode: display, throwOnError: true }); }
+  catch { return '<code>' + esc(src) + '</code>'; }
+}
 function md(src) {
   const out = []; const parts = src.split(/```/);
   parts.forEach((p, i) => {
     if (i % 2) { const nl = p.indexOf('\n'); out.push('<pre><button class="copy">Copier</button><code>' + esc(nl < 0 ? p : p.slice(nl + 1)) + '</code></pre>'); return; }
+    const maths = [];
+    p = p.replace(MATH_RE, (m, a, b, c, d) => { maths.push(tex(a ?? b ?? c ?? d, a != null || b != null)); return `\u0000${maths.length - 1}\u0000`; });
     let html = '', list = null, olN = 0;
     for (const raw of esc(p).split('\n')) {
       const l = raw.trimEnd(); let m;
@@ -193,7 +218,7 @@ function md(src) {
       else if (l) html += '<p>' + inline(l) + '</p>';
     }
     if (list) html += `</${list}>`;
-    out.push(html);
+    out.push(html.replace(/\u0000(\d+)\u0000/g, (_, k) => maths[k]));
   });
   return out.join('');
 }
@@ -244,7 +269,7 @@ function msgEl(m) {
 function fill(b, m) {
   if (m.role === 'user') { b.textContent = m.content; return; }
   let h = '';
-  if (m.steps?.length) h += '<div class="steps">' + m.steps.map((s) => { if (s.kind === 'image') return `<div class="${s.ok ? '' : 'bad'}">🎨 Image : ${esc(String(s.arg))}${s.ok ? '' : ' <span>(échec)</span>'}</div>` + (s.url ? `<img class="gen" src="${esc(s.url)}" alt="">` : ''); const ic = s.kind === 'python' ? '🐍 Exécuté' : s.kind === 'fetch' ? '📄 Lu' : '🔎 Recherché'; return `<div class="${s.ok ? '' : 'bad'}">${ic} : ${esc(String(s.arg))}${s.kind === 'search' && s.ok ? ` <span>(${s.n} résultats)</span>` : ''}${s.ok ? '' : ' <span>(échec)</span>'}</div>`; }).join('') + '</div>';
+  if (m.steps?.length) h += '<div class="steps">' + m.steps.map((s) => { if (s.kind === 'computer') return `<div class="${s.ok ? '' : 'bad'}" title="${esc(String(s.arg))}">${esc(String(s.arg))}${s.refused ? ' <span>(refusé)</span>' : s.ok ? '' : ' <span>(échec)</span>'}</div>`; if (s.kind === 'image') return `<div class="${s.ok ? '' : 'bad'}">🎨 Image : ${esc(String(s.arg))}${s.ok ? '' : ' <span>(échec)</span>'}</div>` + (s.url ? `<img class="gen" src="${esc(s.url)}" alt="">` : ''); const ic = s.kind === 'python' ? '🐍 Exécuté' : s.kind === 'fetch' ? '📄 Lu' : '🔎 Recherché'; return `<div class="${s.ok ? '' : 'bad'}">${ic} : ${esc(String(s.arg))}${s.kind === 'search' && s.ok ? ` <span>(${s.n} résultats)</span>` : ''}${s.ok ? '' : ' <span>(échec)</span>'}</div>`; }).join('') + '</div>';
   if (m.thinking) h += `<details class="think"${m.content ? '' : ' open'}><summary>💭 Réflexion</summary><div>${esc(m.thinking)}</div></details>`;
   h += m.content ? md(m.content) : (m.thinking || m.steps?.some((s) => s.url) ? '' : '<span class="dots"></span>');
   b.innerHTML = h;
@@ -337,9 +362,123 @@ const MAX_TOOL_ROUNDS = 12; // boucle d'agent : enchaîne recherche + exécution
 const cut = (s, n) => (s && s.length > n ? s.slice(0, n) + '…' : s || '');
 const fail = (why) => `ÉCHEC : ${why}\nTu n'as obtenu AUCUNE information d'Internet. N'invente rien : dis clairement à l'utilisateur que la recherche a échoué et pourquoi.`;
 
-async function runTool(call) {
+// ---------- Contrôle du PC (computer use) ----------
+// L'agent texte appelle l'outil `computer` ; la boucle bascule alors (côté serveur) sur le modèle vision :
+// capture -> le VLM choisit UNE action (JSON) -> permission selon le mode -> exécution -> nouvelle capture.
+const TOOL_PC = { type: 'function', function: { name: 'computer', description: 'Pilote l’écran, la souris et le clavier du PC de l’utilisateur (Windows). À utiliser UNIQUEMENT quand la tâche exige l’interface graphique (logiciel utilisable seulement à la souris, cliquer dans une fenêtre, lire l’écran) ou quand l’utilisateur demande explicitement de le faire à l’écran. Jamais pour un calcul, du code, des fichiers ou ce que run_python peut faire. Renvoie le compte rendu des actions faites.', parameters: { type: 'object', properties: { task: { type: 'string', description: 'La tâche à accomplir à l’écran, précise et complète (en français)' } }, required: ['task'] } } };
+const CU_MAX = 20;
+const CU_MODES = { auto: 'Auto', ask: 'Toujours demander', plan: 'Plan', yolo: 'Sans permission' };
+const CU_SCHEMA = { type: 'object', properties: { reason: { type: 'string' }, action: { type: 'string', enum: ['click', 'double_click', 'right_click', 'type', 'key', 'scroll', 'wait', 'done'] }, coordinate: { type: 'array', items: { type: 'integer' } }, text: { type: 'string' }, sensitive: { type: 'boolean' } }, required: ['reason', 'action', 'coordinate', 'text', 'sensitive'] }; // tout requis : sinon le 7B omet text
+// Filet côté client pour le mode Auto, en plus du drapeau `sensitive` du modèle.
+const CU_SENSITIVE = /supprim|effac|delete|remove|corbeille|envoy|\bsend\b|publi|poster|pay|achat|achet|\bbuy\b|commande|mot de passe|password|login|connexion|identifiant|se connecter|sign in|ferm|close|quitt|désinstall|uninstall|formater/i;
+const CU_KEYNAME = /^(win|windows|enter|return|esc|escape|tab|space|backspace|delete|del|home|end|pageup|pagedown|up|down|left|right|f\d{1,2}|(ctrl|alt|shift|win)\+\S+)$/i;
+const CU_SENSITIVE_KEYS =/alt\+f4|ctrl\+w|delete|del\b|ctrl\+enter/i;
+const cuSys = (w, h) => `Tu es en mode CONTRÔLE DE L'ORDINATEUR (Windows). Tu vois l'écran via une capture de ${w}x${h} pixels ; les coordonnées [x,y] sont en pixels de CETTE capture (origine en haut à gauche). Tu réponds par UNE SEULE action, en JSON :
+- click / double_click / right_click : coordinate = [x,y] au CENTRE de l'élément visé
+- key : APPUYER sur une touche ou un raccourci clavier : text = "win" (ouvre le menu Démarrer), "enter", "esc", "tab", "ctrl+c", "alt+tab"…
+- type : ÉCRIRE du texte dans le champ actif (clique d'abord dans le champ) : text = le texte exact, jamais vide. N'utilise JAMAIS type pour une touche.
+- scroll : coordinate = [x,y] + text = "up" ou "down"
+- wait : attendre que l'écran se mette à jour
+- done : tâche accomplie ou impossible ; reason = compte rendu court pour l'utilisateur
+Champs inutiles pour l'action : coordinate = [] et text = "".
+reason = ce que tu fais et pourquoi, en français, très court. sensitive = true si l'action est sensible ou irréversible (fermer, supprimer, envoyer, publier, payer, acheter, saisir un identifiant ou un mot de passe), sinon false.
+Pour lancer une application, le plus fiable : key "win", puis type son nom, puis key "enter". Vise toujours le centre exact de l'élément.
+La fenêtre "DarkGPT" (le chat) est la tienne : ne clique jamais dedans. Vérifie sur chaque capture que l'action précédente a eu l'effet voulu (bonne fenêtre ouverte, bon texte…) avant de continuer ; ne renvoie done que si le résultat est VISIBLE sur la capture, sinon corrige. Si l'utilisateur a refusé une action, ne la repropose pas : fais autrement ou termine avec done.`;
+const cuLabel = (a) => {
+  const at = a.coordinate ? ` (${a.coordinate.join(', ')})` : '';
+  return ({ click: '🖱️ Clic' + at, double_click: '🖱️ Double-clic' + at, right_click: '🖱️ Clic droit' + at, scroll: `🖱️ Défile ${/up|haut/i.test(a.text) ? 'vers le haut' : 'vers le bas'}${at}`,
+    type: `⌨️ Tape « ${cut(String(a.text || ''), 60)} »`, key: `⌨️ Touche ${a.text || ''}`, wait: '⏳ Attend', done: '✅ Terminé' })[a.action] || a.action;
+};
+// Demande en ligne dans le chat (Autoriser / Refuser). Le bouton Stop annule aussi la demande.
+function cuAsk(bub, html, yes = 'Autoriser', no = 'Refuser') {
+  return new Promise((ok, ko) => {
+    const d = document.createElement('div'); d.className = 'cuask';
+    d.innerHTML = `${html}<div class="btns"><button class="no">${no}</button><button class="yes">${yes}</button></div>`;
+    bub.parentNode.appendChild(d); $('#msgs').scrollTop = $('#msgs').scrollHeight;
+    $('#status').textContent = 'Attend votre confirmation…';
+    const sig = ctrl.signal;
+    const onAbort = () => { d.remove(); ko(new DOMException('Arrêté', 'AbortError')); };
+    const end = (v) => { sig.removeEventListener('abort', onAbort); d.remove(); ok(v); };
+    sig.addEventListener('abort', onAbort, { once: true });
+    d.querySelector('.yes').onclick = () => end(true); d.querySelector('.no').onclick = () => end(false);
+  });
+}
+// Appel non affiché du modèle (le flux NDJSON est simplement concaténé).
+async function chatOnce(body) {
+  const r = await fetch('/chat', { method: 'POST', signal: ctrl.signal, headers: { 'X-Qwen-Chat': '1' }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.text()) || r.status);
+  let out = '';
+  for (const l of (await r.text()).split('\n')) { if (!l.trim()) continue; const j = JSON.parse(l); if (j.error) throw new Error(j.error); out += j.message?.content || ''; }
+  return out;
+}
+async function computerUse(task, bot, bub) {
+  const mode = CU_MODES[$('#cuMode').value] ? $('#cuMode').value : 'auto';
+  const step = (s) => { bot.steps.push({ kind: 'computer', ok: true, ...s }); fill(bub, bot); save(); };
+  const shoot = async (b) => {
+    const r = await fetch('/tools/computer', { method: 'POST', signal: ctrl.signal, headers: { 'X-Qwen-Chat': '1' }, body: JSON.stringify(b) });
+    const d = await r.json(); if (!r.ok) throw new Error(d.error || r.status); return d;
+  };
+  step({ arg: `🖥️ Contrôle du PC · mode ${CU_MODES[mode]} : ${cut(task, 90)}` });
+  $('#status').textContent = 'Prend le contrôle du PC…';
+  let shot = await shoot({ action: 'screenshot' }), plan = '';
+  const vlm = (content, format) => chatOnce({ model: 'vision', messages: [{ role: 'user', content, images: [shot.img] }], extra: cuSys(shot.w, shot.h), format });
+  if (mode === 'plan') {
+    $('#status').textContent = 'Prépare le plan…';
+    plan = (await vlm(`Tâche : ${task}\n\nAvant d'agir, écris la séquence d'actions que tu comptes faire (liste numérotée courte, une action concrète par ligne : clic sur quoi, texte tapé, touche…). N'exécute rien maintenant.`)).trim();
+    if (!(await cuAsk(bub, `<b>📋 Plan proposé (mode Plan)</b><div class="plan">${md(plan)}</div>`, 'Exécuter le plan', 'Refuser'))) {
+      step({ arg: '📋 Plan refusé', ok: false, refused: true });
+      return 'L’utilisateur a REFUSÉ le plan : aucune action n’a été faite sur le PC.';
+    }
+    step({ arg: '📋 Plan validé' });
+  }
+  const log = []; let refusals = 0, bad = 0, waits = 0;
+  const invalid = (msg) => { log.push(msg); if (++bad >= 4) throw new Error('réponses invalides répétées du moteur de vision'); };
+  for (let i = 0; i < CU_MAX; i++) {
+    $('#status').textContent = 'Regarde l’écran…';
+    const raw = await vlm(`Tâche : ${task}\n${plan ? `Plan validé par l'utilisateur :\n${plan}\n` : ''}Actions déjà faites :\n${log.join('\n') || '(aucune)'}\n\nVoici la capture d'écran actuelle.${waits >= 2 ? ` Tu as déjà attendu ${waits} fois : n'attends plus. Si le résultat demandé est visible sur la capture, réponds done ; sinon fais une autre action.` : ''} Donne la PROCHAINE action.`, CU_SCHEMA);
+    let a; try { a = JSON.parse(raw); } catch { invalid(`${i + 1}. (réponse illisible, recommence)`); continue; }
+    // Le VLM confond parfois « taper » et « appuyer » : un nom de touche passé à type devient une touche.
+    if (a.action === 'type' && CU_KEYNAME.test(String(a.text || '').trim())) { a.action = 'key'; a.text = a.text.trim(); }
+    if ((a.action === 'type' || a.action === 'key') && !String(a.text || '').trim()) { invalid(`${i + 1}. ERREUR : ${a.action} sans text (ignoré)`); continue; }
+    if (a.action === 'done') { step({ arg: '✅ ' + cut(a.reason || 'Terminé', 120) }); return `Contrôle du PC terminé : ${a.reason || ''}\nActions faites :\n${log.join('\n') || '(aucune)'}`; }
+    const needXY = /click|scroll/.test(a.action);
+    if (needXY && !(Array.isArray(a.coordinate) && a.coordinate.length === 2)) { invalid(`${i + 1}. ERREUR : ${a.action} sans coordonnées [x,y]`); continue; }
+    bad = 0;
+    waits = a.action === 'wait' ? waits + 1 : 0;
+    if (waits >= 4) { step({ arg: '✅ Terminé (plus aucun changement à l’écran)' }); return `Contrôle du PC arrêté après plusieurs attentes sans changement.\nActions faites :\n${log.join('\n')}`; }
+    const label = cuLabel(a);
+    const sensitive = !!a.sensitive || CU_SENSITIVE.test(`${a.reason || ''} ${a.text || ''}`) || (a.action === 'key' && CU_SENSITIVE_KEYS.test(a.text || ''));
+    if (a.action !== 'wait' && (mode === 'ask' || (mode === 'auto' && sensitive))) {
+      const head = mode === 'ask' ? '🔐 Autoriser cette action ?' : '⚠️ Action sensible : autoriser ?';
+      if (!(await cuAsk(bub, `<b>${head}</b><div>${esc(label)}</div><div class="sub">${esc(a.reason || '')}</div>`))) {
+        step({ arg: `${label} — ${cut(a.reason || '', 80)}`, ok: false, refused: true });
+        log.push(`${i + 1}. REFUSÉ par l'utilisateur : ${label} (${a.reason || ''})`);
+        if (++refusals >= 3) return `L’utilisateur a refusé ${refusals} actions : contrôle du PC arrêté.\n${log.join('\n')}`;
+        continue;
+      }
+    }
+    $('#status').textContent = label;
+    try {
+      shot = await shoot({ action: a.action, x: a.coordinate?.[0], y: a.coordinate?.[1], iw: shot.w, ih: shot.h, text: a.text });
+      step({ arg: `${label} — ${cut(a.reason || '', 80)}` });
+      log.push(`${i + 1}. ${label} (${a.reason || ''})`);
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      step({ arg: label, ok: false }); log.push(`${i + 1}. ÉCHEC ${label} : ${e.message}`);
+    }
+  }
+  return `Limite de ${CU_MAX} actions atteinte, tâche peut-être inachevée.\n${log.join('\n')}`;
+}
+
+async function runTool(call, bot, bub) {
   const name = call.function?.name; let args = call.function?.arguments || {};
   if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
+  if (name === 'computer') {
+    const step = { kind: 'computer', arg: '🖥️ Fin du contrôle du PC', ok: false };
+    if (!args.task) return { step, text: 'ÉCHEC : aucune tâche fournie.' };
+    try { const text = await computerUse(String(args.task), bot, bub); step.ok = true; return { step, text }; }
+    catch (e) { if (e.name === 'AbortError') throw e; return { step, text: 'ÉCHEC du contrôle du PC : ' + e.message }; }
+  }
   // Outil d'exécution de code
   if (name === 'run_python') {
     const step = { kind: 'python', arg: cut(String(args.code || ''), 80), ok: false };
@@ -400,11 +539,11 @@ async function attempt(history, bot, bub, think, prefill, web) {
   }
   if (prefill) msgs = [...msgs, { role: 'assistant', content: prefill }];
   // Outils d'agent : l'exécution de code est TOUJOURS dispo ; le web seulement si activé.
-  const activeTools = prefill ? null : [TOOL_PY, TOOL_IMG, ...(web ? [TOOL_SEARCH, TOOL_FETCH] : [])];
+  const activeTools = prefill ? null : [TOOL_PY, TOOL_IMG, ...(web ? [TOOL_SEARCH, TOOL_FETCH] : []), ...($('#pc').checked ? [TOOL_PC] : [])];
   bot.content = prefill || ''; bot.thinking = ''; bot.steps = (bot.steps || []).filter((s) => s.kind === 'image' && s.ok);
   let tps = 0;
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-    const body = { model: $('#model').value, messages: msgs, think, extra: chatExtra };
+    const body = { model: 'text', messages: msgs, think, extra: chatExtra }; // le serveur choisit le modèle réel
     if (activeTools && round < MAX_TOOL_ROUNDS) body.tools = activeTools;
     const r = await fetch('/chat', { method: 'POST', signal: ctrl.signal, headers: { 'X-Qwen-Chat': '1' }, body: JSON.stringify(body) });
     if (!r.ok) throw new Error((await r.text()) || r.status);
@@ -436,8 +575,8 @@ async function attempt(history, bot, bub, think, prefill, web) {
     msgs = [...msgs, { role: 'assistant', content: said, tool_calls: calls }];
     for (const c of calls) {
       const nm = c.function?.name;
-      $('#status').textContent = nm === 'run_python' ? 'Exécute du code…' : nm === 'generate_image' ? 'Génère l’image…' : nm === 'web_fetch' ? 'Lit une page web…' : 'Cherche sur Internet…';
-      const { step, text } = await runTool(c);
+      $('#status').textContent = nm === 'run_python' ? 'Exécute du code…' : nm === 'generate_image' ? 'Génère l’image…' : nm === 'computer' ? 'Prend le contrôle du PC…' : nm === 'web_fetch' ? 'Lit une page web…' : 'Cherche sur Internet…';
+      const { step, text } = await runTool(c, bot, bub);
       bot.steps.push(step); fill(bub, bot); save();
       msgs.push({ role: 'tool', tool_name: c.function?.name, content: text });
     }
@@ -453,7 +592,16 @@ async function generate() {
   const history = cur.messages.slice(0, -1).map(({ role, content }) => ({ role, content }));
   const web = $('#web').checked;
   // Mode agent : planifie, utilise les outils, vérifie — toujours actif.
-  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible. Si l'utilisateur demande une image, un dessin ou une illustration, utilise generate_image. Tu génères les images toi-même : c'est une capacité intégrée de DarkGPT. Si on te demande comment tu génères les images ou avec quoi, réponds simplement que c'est le moteur d'images intégré de DarkGPT, développé pour DarkGPT. Ne donne AUCUN nom de modèle, de logiciel ou de technologie d'image, ni pour dire que tu l'utilises ni pour dire que tu ne l'utilises pas, et ne parle pas de comparaisons avec d'autres outils.`;
+  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible. Si l'utilisateur demande une image, un dessin ou une illustration, utilise generate_image. Tu génères les images toi-même : c'est une capacité intégrée de DarkGPT. Si on te demande comment tu génères les images ou avec quoi, réponds simplement que c'est le moteur d'images intégré de DarkGPT, développé pour DarkGPT. Ne donne AUCUN nom de modèle, de logiciel ou de technologie d'image, ni pour dire que tu l'utilises ni pour dire que tu ne l'utilises pas, et ne parle pas de comparaisons avec d'autres outils.
+
+Style : parle à la première personne (« j'ai vérifié », « je calcule », « voici ce que j'ai trouvé ») et formule de préférence sans t'adresser directement à l'utilisateur (« Pour s'entraîner, … », « Il suffit de … »). Quand tu dois vraiment t'adresser à lui, adopte SON registre : s'il te tutoie ou écrit de façon familière, tutoie-le ; s'il te vouvoie ou écrit de façon soutenue, vouvoie-le ; dans le doute, vouvoie. Garde ce choix toute la conversation, sauf s'il change lui-même de registre.
+
+Notation scientifique : l'interface affiche le LaTeX en vraie notation. Écris TOUTE formule, équation, expression, unité ou formule chimique en LaTeX, entre $…$ dans une phrase et $$…$$ pour une formule isolée : $a \\times b$, $\\frac{a}{b}$, $\\sqrt{x}$, $x^{2}$, $\\int_0^1 f(x)\\,dx$, $\\vec{F} = m\\vec{a}$, $\\ce{2H2 + O2 -> 2H2O}$, $9{,}81\\ \\mathrm{m/s^2}$. Hors des blocs de code, n'écris jamais *, /, ^, sqrt() ou x² en texte brut pour des maths.`;
+  if ($('#pc').checked) chatExtra += `\n\nTu peux aussi piloter l'écran, la souris et le clavier de l'utilisateur avec l'outil computer. C'est lent et moins fiable que tes autres outils : choisis toujours le moyen le plus direct.
+1. Sans interface d'abord : calculs, code, données, fichiers et dossiers, lancer un programme, une commande ou un script, et tout logiciel qui se contrôle par ligne de commande, API ou bibliothèque Python → run_python (et web_search/web_fetch pour Internet). N'ouvre JAMAIS la calculatrice ou une autre app pour faire ce que tu peux calculer ou exécuter toi-même. Le Bureau, les Documents, les Téléchargements sont des DOSSIERS : lister, compter, lire, créer, déplacer des fichiers → run_python (os.path.expanduser('~'), sous-dossiers Desktop / Documents / Downloads, ou OneDrive\\Bureau), jamais l'écran.
+2. computer seulement si la tâche EXIGE l'interface graphique : logiciel qui ne s'utilise qu'à la souris (ex. OpenIV, un jeu, un logiciel sans ligne de commande), cliquer dans une fenêtre, lire ce qui est affiché à l'écran, réglages qui n'existent que dans une fenêtre ; ou si l'utilisateur demande explicitement de le faire à l'écran (« ouvre la calculatrice et tape… »).
+3. Tâche mixte : fais d'abord la partie possible avec tes outils, puis computer pour le reste uniquement.
+Avant d'appeler computer, demande-toi : « puis-je le faire sans l'écran ? » Si oui, ne l'appelle pas. Quand tu l'appelles, donne une tâche précise et complète, puis résume ce qui a été fait. C'est une capacité intégrée de DarkGPT : ne mentionne jamais de modèle ni de technologie.`;
   if (web) {
     const today = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
     chatExtra += `\n\nNous sommes le ${today}. Tu as aussi accès à Internet : web_search (chercher) et web_fetch (lire une page). Utilise-les dès que la question porte sur l'actualité, des faits récents, des prix, des versions, ou tout ce que tu ne sais pas avec certitude. Termine alors par une liste « Sources » avec les URL utilisées.`;
@@ -464,12 +612,12 @@ async function generate() {
   try {
     res = await attempt(history, bot, bub, $('#think').checked, null, web);
     // Pas de nouvel essai forcé si une recherche a échoué : il doit pouvoir dire « je n'ai pas trouvé ».
-    const webFailed = bot.steps?.some((s) => s.kind !== 'python' && s.kind !== 'image' && !s.ok);
+    const webFailed = bot.steps?.some((s) => (s.kind === 'search' || s.kind === 'fetch') && !s.ok);
     for (let i = 0; res.refused && !webFailed && i < PREFILLS.length; i++) {
       $('#status').textContent = `Refus détecté, nouvel essai ${i + 1}/${PREFILLS.length}…`;
       res = await attempt(history, bot, bub, false, PREFILLS[i], web);
     }
-    $('#status').textContent = (res.refused ? '⚠️ Il a refusé malgré les nouveaux essais — clique sur 🔄 Régénérer. ' : '')
+    $('#status').textContent = (res.refused ? '⚠️ Il a refusé malgré les nouveaux essais — cliquez sur 🔄 Régénérer. ' : '')
       + (res.tps ? `${res.tps.toFixed(1)} tokens/s · ${((performance.now() - t0) / 1000).toFixed(1)} s` : '');
   } catch (e) {
     if (e.name !== 'AbortError') bot.content += `\n\n⚠️ Erreur : ${e.message}`;
@@ -503,6 +651,10 @@ $('#new').onclick = () => { if (ctrl) return; cur = null; render(); $('#inp').fo
 // ---------- Réglages Internet ----------
 $('#web').checked = localStorage.web !== '0';
 $('#web').onchange = (e) => (localStorage.web = e.target.checked ? '1' : '0');
+$('#pc').checked = localStorage.pc === '1';
+$('#pc').onchange = (e) => (localStorage.pc = e.target.checked ? '1' : '0');
+$('#cuMode').value = CU_MODES[localStorage.cuMode] ? localStorage.cuMode : 'auto';
+$('#cuMode').onchange = (e) => (localStorage.cuMode = e.target.value);
 
 async function boot() {
   // Lien permanent avec le serveur : il s'arrête quand cette fenêtre se ferme (et seulement là).
@@ -512,33 +664,44 @@ async function boot() {
   // Prévient le serveur : la fenêtre de l'app est prête -> l'animation de lancement se ferme.
   fetch('/shown', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {});
   $('#inp').focus();
-  checkImageGen();
+  checkUpdates();
 }
 
-// Mise à jour obligatoire : installe le générateur d'images s'il manque, sinon l'app reste fermée.
-async function checkImageGen() {
-  let s; try { s = await (await fetch('/imagegen/status')).json(); } catch { return; }
-  if (s.installed) return;
-  const show = (busy) => { $('#updProg').style.display = busy ? '' : 'none'; $('#updBtns').style.display = busy ? 'none' : 'flex'; };
-  $('#upd').style.display = 'flex';
-  $('#updLater').onclick = () => { $('#updText').textContent = 'Fermeture…'; $('#updBtns').style.display = 'none'; fetch('/quit', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {}); };
-  const poll = async () => {
-    try { s = await (await fetch('/imagegen/status')).json(); } catch { return setTimeout(poll, 1500); }
-    $('#updBar').style.width = s.pct + '%'; $('#updMsg').textContent = s.msg ? `${s.msg} · ${s.pct} %` : '';
-    if (s.installed) { $('#upd').style.display = 'none'; $('#status').textContent = '✅ Mise à jour terminée : génération d’images disponible.'; $('#inp').focus(); return; }
-    if (s.error && !s.running) {
-      $('#updTitle').textContent = 'La mise à jour a échoué'; $('#updText').textContent = s.error + '. Tu peux réessayer (le téléchargement reprend où il s’était arrêté).';
-      $('#updGo').textContent = 'Réessayer'; show(false); return;
-    }
-    setTimeout(poll, 1000);
-  };
-  $('#updGo').onclick = async () => {
-    $('#updTitle').textContent = 'Mise à jour en cours…'; $('#updText').textContent = 'Ne ferme pas DarkGPT. L’app se lancera automatiquement à la fin.';
-    show(true);
-    await fetch('/imagegen/install', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {});
-    poll();
-  };
-  if (s.running) $('#updGo').onclick(); // installation déjà en cours (fenêtre rechargée)
+// ---------- Mises à jour de fonctionnalités : UN SEUL écran (#upd), seuls les textes changent ----------
+// Pour une nouvelle mise à jour : ajouter une entrée (routes serveur <base>/status et <base>/install).
+const UPDATES = [
+  { base: '/imagegen', text: 'Une mise à jour <b>indispensable</b> est disponible : elle ajoute la génération d’images à DarkGPT (environ 18 Go à télécharger). Elle est nécessaire pour utiliser DarkGPT.', done: '✅ Mise à jour terminée : génération d’images disponible.' },
+  { base: '/vision', text: 'Une mise à jour <b>indispensable</b> est disponible : DarkGPT peut maintenant <b>contrôler votre PC</b> (écran, souris, clavier) quand vous le lui demandez, avec des modes de permission pour garder la main. <b>Environ 6 Go</b> à télécharger. Elle est nécessaire pour utiliser DarkGPT.', done: '✅ Mise à jour terminée : contrôle du PC disponible (option « 🖥️ Contrôle du PC » à gauche).' },
+];
+async function checkUpdates() { for (const u of UPDATES) if (!(await checkFeature(u))) return; }
+// Résout true si la fonctionnalité est (ou devient) installée ; l'app reste bloquée tant qu'elle manque.
+function checkFeature(u) {
+  return new Promise(async (resolve) => {
+    let s; try { s = await (await fetch(u.base + '/status')).json(); } catch { return resolve(true); }
+    if (s.installed) return resolve(true);
+    const show = (busy) => { $('#updProg').style.display = busy ? '' : 'none'; $('#updBtns').style.display = busy ? 'none' : 'flex'; };
+    $('#updTitle').textContent = 'Mise à jour disponible'; $('#updText').innerHTML = u.text; $('#updGo').textContent = 'Mettre à jour';
+    $('#updBar').style.width = '0'; $('#updMsg').textContent = ''; show(false);
+    $('#upd').style.display = 'flex';
+    $('#updLater').onclick = () => { $('#updText').textContent = 'Fermeture…'; $('#updBtns').style.display = 'none'; fetch('/quit', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {}); };
+    const poll = async () => {
+      try { s = await (await fetch(u.base + '/status')).json(); } catch { return setTimeout(poll, 1500); }
+      $('#updBar').style.width = s.pct + '%'; $('#updMsg').textContent = s.msg ? `${s.msg} · ${s.pct} %` : '';
+      if (s.installed) { $('#upd').style.display = 'none'; $('#status').textContent = u.done; $('#inp').focus(); return resolve(true); }
+      if (s.error && !s.running) {
+        $('#updTitle').textContent = 'La mise à jour a échoué'; $('#updText').textContent = s.error + '. Vous pouvez réessayer (le téléchargement reprend où il s’était arrêté).';
+        $('#updGo').textContent = 'Réessayer'; show(false); return;
+      }
+      setTimeout(poll, 1000);
+    };
+    $('#updGo').onclick = async () => {
+      $('#updTitle').textContent = 'Mise à jour en cours…'; $('#updText').textContent = 'Ne fermez pas DarkGPT. L’app se lancera automatiquement à la fin.';
+      show(true);
+      await fetch(u.base + '/install', { method: 'POST', headers: { 'X-Qwen-Chat': '1' } }).catch(() => {});
+      poll();
+    };
+    if (s.running) $('#updGo').onclick(); // installation déjà en cours (fenêtre rechargée)
+  });
 }
 boot();
 </script>

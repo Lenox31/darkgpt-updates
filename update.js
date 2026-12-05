@@ -11,7 +11,7 @@ const LOG = path.join(DIR, 'update.log');
 const log = (m) => { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
 
 // Fichiers qu'on accepte de mettre à jour (jamais la clé ni le verrou, propres à chaque PC).
-const ALLOWED = new Set(['server.js', 'index.html', 'instrlock.js', 'update.js', 'splash.ps1', 'set-logo.ps1', 'icon.ico', 'logo.png', 'user.png', 'instructions.enc']);
+const ALLOWED = new Set(['server.js', 'index.html', 'instrlock.js', 'update.js', 'splash.ps1', 'set-logo.ps1', 'icon.ico', 'logo.png', 'user.png', 'instructions.enc', 'temml.min.js', 'temml.css']);
 
 async function get(url, bin) {
   const r = await fetch(url, { signal: AbortSignal.timeout(20000), headers: { 'Cache-Control': 'no-cache' } });
@@ -28,8 +28,9 @@ async function get(url, bin) {
   let manifest;
   try { manifest = JSON.parse(await get(base + '/manifest.json')); } catch (e) { log('pas de manifeste: ' + e.message); return; }
   const remote = parseInt(manifest.version, 10) || 0;
-  if (remote <= local) return; // déjà à jour
-  const files = (manifest.files || []).filter((f) => ALLOWED.has(f));
+  let files = (manifest.files || []).filter((f) => ALLOWED.has(f));
+  // Déjà à jour : on récupère quand même un fichier publié qui manque (ex. nouveau fichier qu'un ancien updater ignorait).
+  if (remote <= local) files = remote === local ? files.filter((f) => !fs.existsSync(path.join(DIR, f))) : [];
   if (!files.length) return;
 
   log(`maj ${local} -> ${remote} (${files.length} fichiers)`);

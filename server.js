@@ -10,7 +10,7 @@ const logErr = (tag, e) => { try { fs.appendFileSync(CRASH_LOG, `${new Date().to
 process.on('uncaughtException', (e) => logErr('EXC', e));
 process.on('unhandledRejection', (e) => logErr('REJ', e));
 
-const PORT = 11500;
+const PORT = Number(process.env.DARKGPT_PORT) || 11500; // autre port = instance de test isolée
 const DIR = __dirname;
 // Moteur embarqué (invisible, installé par setup) en priorité ; sinon un Ollama déjà présent sur le PC.
 const OLLAMA_EXE = [path.join(DIR, '..', 'engine', 'ollama.exe'), path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe'), path.join(process.env.ProgramFiles || '', 'Ollama', 'ollama.exe')]
@@ -20,7 +20,8 @@ const EDGE = [
   path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
 ].find((p) => fs.existsSync(p));
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.ico': 'image/x-icon', '.png': 'image/png' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.ico': 'image/x-icon', '.png': 'image/png', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+const PUBLIC_JS = new Set(['temml.min.js']); // seul JS servi (jamais server.js & co)
 
 function ollamaUp() {
   return new Promise((res) => {
@@ -41,14 +42,35 @@ async function ensureOllama() {
 
 // Mêmes réglages pour le préchargement et le chat : sinon Ollama recharge le modèle au 1er message.
 const CTX = 8192, KEEP = '30m';
+const OLL = 'http://127.0.0.1:11434';
+// Routage : l'interface demande un RÔLE ('text' | 'vision'), jamais un nom de modèle.
+// text = modèle installé (model.txt, écrit par l'installeur) ; vision = VLM du contrôle du PC.
+const MODELS = {
+  text: (() => { try { return fs.readFileSync(path.join(DIR, 'model.txt'), 'utf8').trim(); } catch { return ''; } })() || 'huihui_ai/qwen3-abliterated:32b',
+  vision: 'huihui_ai/qwen2.5-vl-abliterated:7b',
+};
+// Un seul modèle en VRAM : décharge les autres (unloadLLMs) puis charge celui demandé.
+// Le VLM est téléchargé à la première utilisation s'il manque (installations existantes).
+let modelBusy = Promise.resolve();
+function ensureModel(name) {
+  const run = modelBusy.then(async () => {
+    const { models = [] } = await (await fetch(OLL + '/api/ps')).json();
+    if (models.length === 1 && models[0].name === name) return;
+    const { models: tags = [] } = await (await fetch(OLL + '/api/tags')).json();
+    if (!tags.some((m) => m.name === name)) {
+      const r = await fetch(OLL + '/api/pull', { method: 'POST', body: JSON.stringify({ model: name, stream: false }) });
+      if (!r.ok) throw new Error('téléchargement du modèle impossible : ' + (await r.text()));
+    }
+    if (models.length) await unloadLLMs();
+    const r = await fetch(OLL + '/api/generate', { method: 'POST', body: JSON.stringify({ model: name, keep_alive: KEEP, options: { num_ctx: CTX } }) });
+    if (!r.ok) throw new Error(await r.text());
+  });
+  modelBusy = run.catch(() => {});
+  return run;
+}
 // Charge le modèle en mémoire PENDANT l'animation, pour que le premier message soit immédiat.
 async function preloadModel() {
-  try {
-    const { models } = await (await fetch('http://127.0.0.1:11434/api/tags')).json();
-    const m = (models.find((x) => /huihui_ai\/qwen3-abliterated/.test(x.name)) || models[0] || {}).name;
-    if (m) await (await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST',
-      body: JSON.stringify({ model: m, keep_alive: KEEP, options: { num_ctx: CTX } }) })).text();
-  } catch (e) { logErr('PRELOAD', e); }
+  try { await ensureModel(MODELS.text); } catch (e) { logErr('PRELOAD', e); }
 }
 
 const W = 1100, H = 800;
@@ -370,7 +392,7 @@ async function download(url, dst, onBytes) {
       break;
     } catch (e) {
       logErr('IMGDL', `${url} essai ${tryN} : ${e.message}`);
-      if (tryN >= 6) throw new Error('téléchargement impossible, vérifie ta connexion Internet');
+      if (tryN >= 6) throw new Error('téléchargement impossible, vérifiez votre connexion Internet');
       await new Promise((res) => setTimeout(res, 3000 * tryN));
     }
   }
@@ -418,6 +440,38 @@ async function installImageGen() {
   } finally { imgSetup.running = false; }
 }
 
+// Installation du contrôle du PC (modèle vision) : même écran de mise à jour que le générateur d'images.
+const visionSetup = { running: false, pct: 0, msg: '', error: '' };
+async function visionInstalled() {
+  try { const { models = [] } = await (await fetch(OLL + '/api/tags')).json(); return models.some((m) => m.name === MODELS.vision); }
+  catch { return true; } // moteur injoignable : on ne bloque pas l'app pour ça
+}
+async function installVision() {
+  Object.assign(visionSetup, { running: true, pct: 0, msg: 'Préparation…', error: '' });
+  try {
+    const r = await fetch(OLL + '/api/pull', { method: 'POST', body: JSON.stringify({ model: MODELS.vision, stream: true }) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const layers = {}; let buf = '';
+    for await (const chunk of r.body) {
+      buf += Buffer.from(chunk).toString('utf8');
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const l of lines) {
+        if (!l.trim()) continue;
+        const j = JSON.parse(l);
+        if (j.error) throw new Error(j.error);
+        if (j.digest && j.total) layers[j.digest] = [j.total, j.completed || 0];
+        let t = 0, d = 0; for (const [a, b] of Object.values(layers)) { t += a; d += b; }
+        if (t) { visionSetup.pct = Math.min(99, Math.floor((100 * d) / t)); visionSetup.msg = `Téléchargement du contrôle du PC · ${(d / 1e9).toFixed(1)} / ${(t / 1e9).toFixed(1)} Go`; }
+      }
+    }
+    if (!(await visionInstalled())) throw new Error('fichiers manquants après l’installation');
+    Object.assign(visionSetup, { pct: 100, msg: 'Terminé' });
+  } catch (e) {
+    logErr('VISIONSETUP', e);
+    visionSetup.error = /fetch|network|ECONN|socket/i.test(e.message) ? 'téléchargement impossible, vérifiez votre connexion Internet' : e.message;
+  } finally { visionSetup.running = false; }
+}
+
 // Ferme la fenêtre DarkGPT et arrête le serveur (« Plus tard » sur la mise à jour obligatoire).
 function quitApp() {
   psRun(`Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*--app=http://127.0.0.1:${PORT}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`, 8000)
@@ -444,7 +498,7 @@ function genImage(a) {
     const prompt = String(a.prompt || '').trim().slice(0, 2000);
     if (!prompt) throw new Error('prompt vide');
     const bin = sdBin();
-    if (!bin || !imgInstalled()) throw new Error('générateur d’images non installé : relance DarkGPT pour faire la mise à jour');
+    if (!bin || !imgInstalled()) throw new Error('générateur d’images non installé : relancez DarkGPT pour faire la mise à jour');
     const snap = (v, d) => Math.min(1536, Math.max(256, Math.round((Number(v) || d) / 64) * 64));
     const W = snap(a.width, 1024), H = snap(a.height, 1024);
     const steps = Math.min(8, Math.max(1, Math.round(Number(a.steps) || 4)));
@@ -470,6 +524,98 @@ function genImage(a) {
     return { url: '/img/' + name, width: W, height: H, steps, seed, seconds: Math.round((Date.now() - t0) / 1000) };
   });
   imgBusy = run.catch(() => {});
+  return run;
+}
+
+// ---------- Contrôle du PC (computer use) : PowerShell + user32, 100 % local ----------
+// Un seul appel PowerShell par tour : exécute l'action, attend, puis renvoie une nouvelle capture
+// (réduite, dimensions multiples de 28 pour le VLM). Les coordonnées arrivent en fraction de l'image.
+const CU_CS = `using System;using System.Text;using System.Threading;using System.Runtime.InteropServices;
+public static class DG {
+ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+ [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+ [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+ [DllImport("user32.dll")] static extern void mouse_event(uint f,int x,int y,int d,UIntPtr e);
+ [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte sc,uint f,UIntPtr e);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder s,int n);
+ [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk; public ushort sc; public uint fl; public uint t; public IntPtr ex; }
+ [StructLayout(LayoutKind.Explicit,Size=40)] struct IN { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KI ki; }
+ [DllImport("user32.dll")] static extern uint SendInput(uint n,IN[] i,int sz);
+ public static string Title(IntPtr h){ var s=new StringBuilder(256); GetWindowText(h,s,256); return s.ToString(); }
+ public static void Focus(IntPtr h){ keybd_event(0x12,0,0,UIntPtr.Zero); keybd_event(0x12,0,2,UIntPtr.Zero); SetForegroundWindow(h); }
+ public static void Click(int x,int y,int n,bool right){ SetCursorPos(x,y); Thread.Sleep(60); uint d=right?8u:2u,u=right?16u:4u;
+  for(int i=0;i<n;i++){ mouse_event(d,0,0,0,UIntPtr.Zero); mouse_event(u,0,0,0,UIntPtr.Zero); Thread.Sleep(70);} }
+ public static void Scroll(int x,int y,int c){ SetCursorPos(x,y); Thread.Sleep(60); mouse_event(0x800,0,0,c*120,UIntPtr.Zero); }
+ static uint Ext(byte k){ return (k>=0x21&&k<=0x28)||k==0x2D||k==0x2E||k==0x5B?1u:0u; }
+ public static void Keys(byte[] v){ foreach(var k in v) keybd_event(k,0,Ext(k),UIntPtr.Zero); Thread.Sleep(30);
+  for(int i=v.Length-1;i>=0;i--) keybd_event(v[i],0,Ext(v[i])|2,UIntPtr.Zero); }
+ public static void Type(string s){ int sz=Marshal.SizeOf(typeof(IN));
+  foreach(char c in s.Replace("\\r","")){ if(c=='\\n'){ Keys(new byte[]{0x0D}); continue; }
+   var a=new IN[2]; a[0].type=1; a[0].ki.sc=c; a[0].ki.fl=4; a[1].type=1; a[1].ki.sc=c; a[1].ki.fl=6; SendInput(2,a,sz); Thread.Sleep(6);} }
+}`;
+const cuScript = (p) => `$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(CU_CS).toString('base64')}')))
+$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(JSON.stringify(p)).toString('base64')}')) | ConvertFrom-Json
+[void][DG]::SetProcessDPIAware()
+$sw=[DG]::GetSystemMetrics(0); $sh=[DG]::GetSystemMetrics(1)
+$t=[IntPtr][int64]$p.target
+if ($p.act -match 'type|key|scroll' -and $p.target -ne 0 -and [DG]::IsWindow($t) -and ([DG]::Title([DG]::GetForegroundWindow()) -like 'DarkGPT*')) { [DG]::Focus($t); Start-Sleep -Milliseconds 250 }
+if ($p.act -eq 'type' -and ([DG]::Title([DG]::GetForegroundWindow()) -like 'DarkGPT*')) { throw 'aucun champ cible actif : clique d''abord dans le champ où taper' }
+$x=[int]($p.fx*$sw); $y=[int]($p.fy*$sh)
+switch ($p.act) {
+ 'click' { [DG]::Click($x,$y,1,$false) }
+ 'double_click' { [DG]::Click($x,$y,2,$false) }
+ 'right_click' { [DG]::Click($x,$y,1,$true) }
+ 'scroll' { [DG]::Scroll($x,$y,[int]$p.clicks) }
+ 'type' { [DG]::Type([string]$p.text) }
+ 'key' { [DG]::Keys([byte[]]@($p.vks)) }
+}
+if ($p.wait) { Start-Sleep -Milliseconds $p.wait }
+$s=[Math]::Min(1.0,1260.0/$sw); $w=[Math]::Max(28,[int]([Math]::Round($sw*$s/28)*28)); $h=[Math]::Max(28,[int]([Math]::Round($sh*$s/28)*28))
+$b=New-Object Drawing.Bitmap $sw,$sh; $g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$b.Size)
+$o=New-Object Drawing.Bitmap $w,$h; $g2=[Drawing.Graphics]::FromImage($o); $g2.InterpolationMode='HighQualityBicubic'; $g2.DrawImage($b,0,0,$w,$h)
+$ms=New-Object IO.MemoryStream; $o.Save($ms,[Drawing.Imaging.ImageFormat]::Png)
+$fg=[DG]::GetForegroundWindow(); $dark=0; if ([DG]::Title($fg) -like 'DarkGPT*') { $dark=1 }
+[Console]::Out.Write("$([int64]$fg) $dark $sw $sh $w $h " + [Convert]::ToBase64String($ms.ToArray()))`;
+const VK = { enter: 13, return: 13, tab: 9, esc: 27, escape: 27, space: 32, backspace: 8, delete: 46, del: 46, insert: 45, home: 36, end: 35,
+  pageup: 33, pagedown: 34, up: 38, down: 40, left: 37, right: 39, win: 91, windows: 91, super: 91, cmd: 91, ctrl: 17, control: 17, alt: 18, shift: 16 };
+function vkList(s) {
+  const ks = String(s || '').toLowerCase().replace(/[\s_]/g, '').split('+').filter(Boolean);
+  if (!ks.length || ks.length > 4) throw new Error('touche invalide');
+  return ks.map((k) => {
+    if (VK[k]) return VK[k];
+    if (/^f([1-9]|1[0-2])$/.test(k)) return 111 + Number(k.slice(1));
+    if (/^[a-z0-9]$/.test(k)) return k.toUpperCase().charCodeAt(0);
+    throw new Error('touche inconnue : ' + k);
+  });
+}
+const CU_ACTS = new Set(['screenshot', 'click', 'double_click', 'right_click', 'type', 'key', 'scroll', 'wait']);
+let cuTarget = 0, cuBusy = Promise.resolve(); // cuTarget = dernière fenêtre active hors DarkGPT (pour taper au bon endroit)
+function computer(a) {
+  const run = cuBusy.then(async () => {
+    const act = String(a.action || 'screenshot');
+    if (!CU_ACTS.has(act)) throw new Error('action inconnue : ' + act);
+    const p = { act, target: cuTarget, fx: 0, fy: 0, wait: act === 'screenshot' ? 0 : act === 'wait' ? 2000 : 1000 };
+    if (/click|scroll/.test(act)) {
+      const iw = Number(a.iw), ih = Number(a.ih), x = Number(a.x), y = Number(a.y);
+      if (!(iw > 0 && ih > 0 && x >= 0 && y >= 0 && x <= iw && y <= ih)) throw new Error('coordonnées hors de l’écran');
+      p.fx = x / iw; p.fy = y / ih;
+    }
+    if (act === 'type') { p.text = String(a.text || '').slice(0, 2000); if (!p.text) throw new Error('texte vide'); }
+    if (act === 'key') p.vks = vkList(a.text);
+    if (act === 'scroll') p.clicks = /up|haut/i.test(String(a.text)) ? 5 : -5;
+    const out = await new Promise((ok, ko) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(cuScript(p), 'utf16le').toString('base64')],
+      { windowsHide: true, timeout: 60000, maxBuffer: 50e6 }, (e, o, se) => (e ? ko(new Error(String(se || e.message).trim().split('\n')[0])) : ok(String(o)))));
+    const [fg, dark, sw, sh, w, h, img] = out.trim().split(' ');
+    if (!img) throw new Error('capture d’écran impossible');
+    if (dark === '0' && fg !== '0') cuTarget = Number(fg);
+    return { img, w: Number(w), h: Number(h), sw: Number(sw), sh: Number(sh) };
+  });
+  cuBusy = run.catch(() => {});
   return run;
 }
 
@@ -506,9 +652,11 @@ const server = http.createServer(async (req, res) => {
     let a;
     try { a = JSON.parse(await readBody(req, 20e6)); } catch { return json(res, 400, { error: 'Requête invalide.' }); }
     const msgs = (Array.isArray(a.messages) ? a.messages : []).filter((m) => m && m.role !== 'system');
-    const sys = instr.read() + (a.extra ? '\n\n' + String(a.extra).slice(0, 4000) : '');
-    const body = JSON.stringify({ model: a.model, messages: [{ role: 'system', content: sys }, ...msgs], stream: true,
-      think: !!a.think, tools: a.tools, keep_alive: KEEP, options: { num_ctx: CTX } });
+    const sys = instr.read() + (a.extra ? '\n\n' + String(a.extra).slice(0, 8000) : '');
+    const vision = a.model === 'vision', model = vision ? MODELS.vision : MODELS.text;
+    try { await ensureModel(model); } catch (e) { logErr('MODEL', e); return json(res, 502, { error: e.message }); }
+    const body = JSON.stringify({ model, messages: [{ role: 'system', content: sys }, ...msgs], stream: true,
+      think: !vision && !!a.think, tools: vision ? undefined : a.tools, format: a.format, keep_alive: KEEP, options: { num_ctx: CTX } });
     const up = http.request({ host: '127.0.0.1', port: 11434, path: '/api/chat', method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, (r) => {
       res.writeHead(r.statusCode, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
@@ -528,6 +676,12 @@ const server = http.createServer(async (req, res) => {
     } catch (e) { return json(res, 400, { stdout: '', stderr: e.message, timedout: false }); }
   }
 
+  // Contrôle du PC (outil d'agent) : action éventuelle + nouvelle capture d'écran.
+  if (req.url === '/tools/computer' && req.method === 'POST') {
+    try { return json(res, 200, await computer(JSON.parse(await readBody(req, 20000)))); }
+    catch (e) { return json(res, 500, { error: e.message }); }
+  }
+
   if (req.url.startsWith('/web/')) {
     try {
       if (req.method === 'POST' && (req.url === '/web/search' || req.url === '/web/fetch')) {
@@ -545,6 +699,11 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/imagegen/status' && req.method === 'GET') return json(res, 200, { installed: imgInstalled(), ...imgSetup });
   if (req.url === '/imagegen/install' && req.method === 'POST') {
     if (!imgSetup.running && !imgInstalled()) installImageGen();
+    return json(res, 200, { ok: true });
+  }
+  if (req.url === '/vision/status' && req.method === 'GET') return json(res, 200, { installed: visionSetup.running ? false : await visionInstalled(), ...visionSetup });
+  if (req.url === '/vision/install' && req.method === 'POST') {
+    if (!visionSetup.running && !(await visionInstalled())) installVision();
     return json(res, 200, { ok: true });
   }
   if (req.url === '/quit' && req.method === 'POST') { json(res, 200, { ok: true }); return setTimeout(quitApp, 200); }
@@ -585,7 +744,7 @@ const server = http.createServer(async (req, res) => {
   }
   const name = req.url === '/' ? 'index.html' : path.basename(req.url.split('?')[0]);
   const file = path.join(DIR, name);
-  if (!TYPES[path.extname(file)] || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
+  if (!TYPES[path.extname(file)] || (path.extname(file) === '.js' && !PUBLIC_JS.has(name)) || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
   // Jamais de cache : chaque ouverture charge la dernière version (pas besoin de F5).
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)], 'Cache-Control': 'no-store, must-revalidate' });
   fs.createReadStream(file).pipe(res);

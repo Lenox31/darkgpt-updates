@@ -1,5 +1,5 @@
 ﻿{
-    "version":  6,
+    "version":  7,
     "files":  [
                   "server.js",
                   "index.html",
@@ -10,6 +10,8 @@
                   "icon.ico",
                   "logo.png",
                   "user.png",
-                  "instructions.enc"
+                  "instructions.enc",
+                  "temml.min.js",
+                  "temml.css"
               ]
 }
