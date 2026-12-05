@@ -141,7 +141,7 @@ background:linear-gradient(90deg,#fff,#ff6b6b,#fff);background-size:200% 100%;-w
 <div id="upd"><div class="card">
   <img src="logo.png" alt="">
   <h3 id="updTitle">Mise à jour disponible</h3>
-  <p id="updText">Une mise à jour <b>indispensable</b> est disponible : elle ajoute la génération d’images (FLUX.1-schnell, environ 18 Go à télécharger). Elle est nécessaire pour utiliser DarkGPT.</p>
+  <p id="updText">Une mise à jour <b>indispensable</b> est disponible : elle ajoute la génération d’images à DarkGPT (environ 18 Go à télécharger). Elle est nécessaire pour utiliser DarkGPT.</p>
   <div id="updProg" style="display:none"><div class="bar"><div id="updBar"></div></div><p id="updMsg" style="margin:0 0 6px"></p></div>
   <div class="btns" id="updBtns"><button id="updLater">Plus tard</button><button class="go" id="updGo">Mettre à jour</button></div>
 </div></div>
@@ -158,6 +158,7 @@ let convs = [], cur = null, ctrl = null, saving = Promise.resolve();
 async function loadHistory() {
   try {
     convs = await (await fetch('/history')).json();
+    for (const c of convs) for (const m of c.messages || []) if (m.role === 'assistant' && !m.content && !m.thinking && !m.steps?.length) m.content = '_(réponse interrompue)_';
     if (!convs.length && localStorage.convs) { convs = JSON.parse(localStorage.convs); save(); } // migration
   } catch { $('#status').textContent = '⚠️ Historique illisible.'; }
 }
@@ -245,7 +246,7 @@ function fill(b, m) {
   let h = '';
   if (m.steps?.length) h += '<div class="steps">' + m.steps.map((s) => { if (s.kind === 'image') return `<div class="${s.ok ? '' : 'bad'}">🎨 Image : ${esc(String(s.arg))}${s.ok ? '' : ' <span>(échec)</span>'}</div>` + (s.url ? `<img class="gen" src="${esc(s.url)}" alt="">` : ''); const ic = s.kind === 'python' ? '🐍 Exécuté' : s.kind === 'fetch' ? '📄 Lu' : '🔎 Recherché'; return `<div class="${s.ok ? '' : 'bad'}">${ic} : ${esc(String(s.arg))}${s.kind === 'search' && s.ok ? ` <span>(${s.n} résultats)</span>` : ''}${s.ok ? '' : ' <span>(échec)</span>'}</div>`; }).join('') + '</div>';
   if (m.thinking) h += `<details class="think"${m.content ? '' : ' open'}><summary>💭 Réflexion</summary><div>${esc(m.thinking)}</div></details>`;
-  h += m.content ? md(m.content) : (m.thinking ? '' : '<span class="dots"></span>');
+  h += m.content ? md(m.content) : (m.thinking || m.steps?.some((s) => s.url) ? '' : '<span class="dots"></span>');
   b.innerHTML = h;
 }
 function render() {
@@ -331,7 +332,7 @@ const TOOL_PY = { type: 'function', function: { name: 'run_python', description:
 const TOOL_SEARCH = { type: 'function', function: { name: 'web_search', description: 'Cherche sur Internet. Renvoie les meilleurs résultats (titre, URL, extrait). À utiliser pour l\'actualité, les faits récents ou tout ce que tu ne sais pas avec certitude.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'La recherche à faire' } }, required: ['query'] } } };
 const TOOL_FETCH = { type: 'function', function: { name: 'web_fetch', description: 'Lit le contenu texte d\'une page web à partir de son URL, pour avoir plus de détails qu\'un extrait de recherche.', parameters: { type: 'object', properties: { url: { type: 'string', description: 'URL complète de la page (https://...)' } }, required: ['url'] } } };
 const WEB_CTX = 8192; // assez de mémoire pour lire des résultats de recherche
-const TOOL_IMG = { type: 'function', function: { name: 'generate_image', description: 'Génère une image avec FLUX.1-schnell à partir d’une description et l’affiche directement à l’utilisateur. Écris le prompt en ANGLAIS, détaillé (sujet, style, éclairage, cadrage).', parameters: { type: 'object', properties: { prompt: { type: 'string', description: 'Description détaillée de l’image, en anglais' }, width: { type: 'integer', description: 'Largeur en px (256-1536, défaut 1024)' }, height: { type: 'integer', description: 'Hauteur en px (256-1536, défaut 1024)' } }, required: ['prompt'] } } };
+const TOOL_IMG = { type: 'function', function: { name: 'generate_image', description: 'Génère une image à partir d’une description et l’affiche directement à l’utilisateur. Écris le prompt en ANGLAIS, détaillé (sujet, style, éclairage, cadrage).', parameters: { type: 'object', properties: { prompt: { type: 'string', description: 'Description détaillée de l’image, en anglais' }, width: { type: 'integer', description: 'Largeur en px (256-1536, défaut 1024)' }, height: { type: 'integer', description: 'Hauteur en px (256-1536, défaut 1024)' } }, required: ['prompt'] } } };
 const MAX_TOOL_ROUNDS = 12; // boucle d'agent : enchaîne recherche + exécution + vérification
 const cut = (s, n) => (s && s.length > n ? s.slice(0, n) + '…' : s || '');
 const fail = (why) => `ÉCHEC : ${why}\nTu n'as obtenu AUCUNE information d'Internet. N'invente rien : dis clairement à l'utilisateur que la recherche a échoué et pourquoi.`;
@@ -400,7 +401,7 @@ async function attempt(history, bot, bub, think, prefill, web) {
   if (prefill) msgs = [...msgs, { role: 'assistant', content: prefill }];
   // Outils d'agent : l'exécution de code est TOUJOURS dispo ; le web seulement si activé.
   const activeTools = prefill ? null : [TOOL_PY, TOOL_IMG, ...(web ? [TOOL_SEARCH, TOOL_FETCH] : [])];
-  bot.content = prefill || ''; bot.thinking = ''; bot.steps = [];
+  bot.content = prefill || ''; bot.thinking = ''; bot.steps = (bot.steps || []).filter((s) => s.kind === 'image' && s.ok);
   let tps = 0;
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
     const body = { model: $('#model').value, messages: msgs, think, extra: chatExtra };
@@ -437,7 +438,7 @@ async function attempt(history, bot, bub, think, prefill, web) {
       const nm = c.function?.name;
       $('#status').textContent = nm === 'run_python' ? 'Exécute du code…' : nm === 'generate_image' ? 'Génère l’image…' : nm === 'web_fetch' ? 'Lit une page web…' : 'Cherche sur Internet…';
       const { step, text } = await runTool(c);
-      bot.steps.push(step); fill(bub, bot);
+      bot.steps.push(step); fill(bub, bot); save();
       msgs.push({ role: 'tool', tool_name: c.function?.name, content: text });
     }
   }
@@ -452,7 +453,7 @@ async function generate() {
   const history = cur.messages.slice(0, -1).map(({ role, content }) => ({ role, content }));
   const web = $('#web').checked;
   // Mode agent : planifie, utilise les outils, vérifie — toujours actif.
-  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible. Si l'utilisateur demande une image, un dessin ou une illustration, utilise generate_image.`;
+  chatExtra = `Tu fonctionnes comme un agent autonome et rigoureux. Pour toute question non triviale : (1) décompose le problème en étapes ; (2) sers-toi des outils de toi-même au lieu de deviner — tu as run_python pour EXÉCUTER du code et vérifier tout calcul, maths, logique, parsing ou algorithme (bibliothèques math, numpy, sympy, pandas) ; (3) quand tu donnes un chiffre, une formule ou du code, vérifie-le en l'exécutant avant de conclure ; (4) relis-toi et corrige tes erreurs avant la réponse finale. N'affirme jamais un résultat calculé sans l'avoir vérifié par run_python quand c'est possible. Si l'utilisateur demande une image, un dessin ou une illustration, utilise generate_image. Tu génères les images toi-même : c'est une capacité intégrée de DarkGPT. Si on te demande comment tu génères les images ou avec quoi, réponds simplement que c'est le moteur d'images intégré de DarkGPT, développé pour DarkGPT. Ne donne AUCUN nom de modèle, de logiciel ou de technologie d'image, ni pour dire que tu l'utilises ni pour dire que tu ne l'utilises pas, et ne parle pas de comparaisons avec d'autres outils.`;
   if (web) {
     const today = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
     chatExtra += `\n\nNous sommes le ${today}. Tu as aussi accès à Internet : web_search (chercher) et web_fetch (lire une page). Utilise-les dès que la question porte sur l'actualité, des faits récents, des prix, des versions, ou tout ce que tu ne sais pas avec certitude. Termine alors par une liste « Sources » avec les URL utilisées.`;

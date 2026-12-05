@@ -389,7 +389,7 @@ async function installImageGen() {
       const zips = nv ? ['sd-master-f036d77-bin-win-cuda12-x64.zip', 'cudart-sd-bin-win-cu12-x64.zip'] : ['sd-master-f036d77-bin-win-vulkan-x64.zip'];
       for (const z of zips) jobs.push({ label: 'moteur d’images', url: SD_REL + z, dst: path.join(IMG.root, z), zip: true });
     }
-    for (const [f, url] of IMG_MODELS) if (!fs.existsSync(path.join(IMG.models, f))) jobs.push({ label: 'FLUX.1-schnell', url, dst: path.join(IMG.models, f) });
+    for (const [f, url] of IMG_MODELS) if (!fs.existsSync(path.join(IMG.models, f))) jobs.push({ label: 'générateur d’images', url, dst: path.join(IMG.models, f) });
     // Tailles réelles pour une progression globale juste.
     for (const j of jobs) {
       try { j.size = Number((await fetch(j.url, { method: 'HEAD', headers: { 'User-Agent': 'DarkGPT' } })).headers.get('content-length')) || 0; } catch { j.size = 0; }
